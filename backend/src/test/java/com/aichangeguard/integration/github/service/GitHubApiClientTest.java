@@ -71,14 +71,15 @@ class GitHubApiClientTest {
     @DisplayName("Successfully exchanges GitHub App JWT for installation access token")
     void createInstallationAccessTokenSuccess() throws Exception {
         Long installationId = 12345L;
-        String responseBody = """
+        Instant futureExpiry = Instant.now().plusSeconds(3600);
+        String responseBody = String.format("""
                 {
                   "token": "ghs_installation_token_abc123",
-                  "expires_at": "2026-11-20T18:30:00Z",
+                  "expires_at": "%s",
                   "permissions": { "issues": "write" },
                   "repository_selection": "all"
                 }
-                """;
+                """, futureExpiry.toString());
 
         HttpResponse<String> mockResponse = mockResponse(201, responseBody, Map.of(
                 "x-ratelimit-limit", List.of("5000"),
@@ -91,7 +92,7 @@ class GitHubApiClientTest {
         InstallationAccessToken tokenData = apiClient.createInstallationAccessToken(installationId);
 
         assertThat(tokenData.token()).isEqualTo("ghs_installation_token_abc123");
-        assertThat(tokenData.expiresAt()).isEqualTo(Instant.parse("2026-11-20T18:30:00Z"));
+        assertThat(tokenData.expiresAt()).isEqualTo(futureExpiry);
         assertThat(tokenData.isValid()).isTrue();
 
         // Verify request structure and headers
@@ -112,12 +113,13 @@ class GitHubApiClientTest {
     @DisplayName("getInstallationAccessToken reuses cached token without redundant HTTP calls")
     void getInstallationAccessTokenReusesCache() throws Exception {
         Long installationId = 5555L;
-        String responseBody = """
+        Instant futureExpiry = Instant.now().plusSeconds(3600);
+        String responseBody = String.format("""
                 {
                   "token": "ghs_cached_token_xyz",
-                  "expires_at": "2026-11-20T19:00:00Z"
+                  "expires_at": "%s"
                 }
-                """;
+                """, futureExpiry.toString());
 
         HttpResponse<String> mockResponse = mockResponse(201, responseBody, Map.of());
         when(mockHttpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
@@ -142,12 +144,13 @@ class GitHubApiClientTest {
         // Pre-populate cache with a token expiring in 2 minutes (inside 5-minute safety threshold)
         tokenService.cacheInstallationToken(installationId, "ghs_almost_expired", Instant.now().plusSeconds(120));
 
-        String refreshResponseBody = """
+        Instant freshExpiry = Instant.now().plusSeconds(3600);
+        String refreshResponseBody = String.format("""
                 {
                   "token": "ghs_fresh_refreshed_token",
-                  "expires_at": "2026-11-20T20:00:00Z"
+                  "expires_at": "%s"
                 }
-                """;
+                """, freshExpiry.toString());
         HttpResponse<String> mockResponse = mockResponse(201, refreshResponseBody, Map.of());
         when(mockHttpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
                 .thenReturn(mockResponse);

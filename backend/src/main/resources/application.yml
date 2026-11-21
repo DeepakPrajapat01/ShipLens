@@ -27,15 +27,18 @@ management:
       base-path: /actuator
   endpoint:
     health:
-      show-details: always
+      show-details: ${MANAGEMENT_HEALTH_SHOW_DETAILS:never}
       probes:
         enabled: true
   info:
     env:
-      enabled: true
+      enabled: false
 
 logging:
   config: classpath:logback-spring.xml
+
+cors:
+  allowed-origins: ${CORS_ALLOWED_ORIGINS:}
 
 changeguard:
   repository:

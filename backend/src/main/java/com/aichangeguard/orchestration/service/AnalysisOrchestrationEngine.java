@@ -329,6 +329,9 @@ public class AnalysisOrchestrationEngine {
                             .build();
                     testExecutionResult = dockerExecutionEngine.executeTests(execRequest);
                 }
+            } else if (request.executeTests() && !dockerProperties.isEnabled()) {
+                log.info("Test execution requested for run {}, but Docker isolation is disabled in this environment.", runId);
+                warnings.add("Dynamic test execution was skipped: Docker isolation is disabled in this environment (DOCKER_ENABLED=false).");
             }
 
             // Stage 10: Production Risk Assessment

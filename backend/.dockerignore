@@ -1,0 +1,22 @@
+# Git and IDE
+.git
+.gitignore
+.idea
+*.iml
+.vscode
+
+# Local environment and secret files
+.env*
+!.env.example
+*.pem
+*.key
+*.crt
+
+# Build outputs and dependencies
+target/
+build/
+node_modules/
+
+# OS metadata
+.DS_Store
+Thumbs.db
