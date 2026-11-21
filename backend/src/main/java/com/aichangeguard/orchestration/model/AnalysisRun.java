@@ -84,6 +84,18 @@ public record AnalysisRun(
         );
     }
 
+    public AnalysisRun withCancelled() {
+        Instant now = Instant.now();
+        return new AnalysisRun(
+                runId, repositoryPath, baseRevision, targetRevision,
+                AnalysisRunStatus.CANCELLED, AnalysisStage.FAILED, progressPercent,
+                createdAt, startedAt,
+                now, "Analysis run was cancelled by user request", warnings,
+                inspectionReport, diffResult, sourceReport, graphReport,
+                apiReport, dbReport, testSelectionReport, testExecutionResult, riskReport
+        );
+    }
+
     public AnalysisRun withCompletedReports(
             List<String> updatedWarnings,
             RepositoryInspectionReport inspectionReport,

@@ -88,6 +88,19 @@ public class GitCommandRunner {
         return result.stdout();
     }
 
+    /**
+     * Reads the content of a file at a specific Git revision using {@code git show <revision>:<relativePath>}.
+     * Returns empty Optional if the file does not exist at that revision.
+     */
+    public java.util.Optional<String> showFileAtRevision(Path repoPath, String revision, String relativePath) {
+        String gitPath = relativePath.replace('\\', '/');
+        CommandResult result = runGit(repoPath, List.of("show", revision + ":" + gitPath));
+        if (result.exitCode() == 0) {
+            return java.util.Optional.of(result.stdout());
+        }
+        return java.util.Optional.empty();
+    }
+
     public record CommandResult(int exitCode, String stdout, String stderr) {}
 
     private CommandResult runGit(Path workingDir, List<String> gitArgs) {

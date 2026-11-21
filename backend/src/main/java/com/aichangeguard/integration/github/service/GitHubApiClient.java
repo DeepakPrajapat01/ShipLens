@@ -1,16 +1,35 @@
 package com.aichangeguard.integration.github.service;
 
+import com.aichangeguard.common.error.ChangeGuardException;
+import com.aichangeguard.common.error.ErrorCode;
 import com.aichangeguard.integration.github.config.GitHubAppProperties;
+import com.aichangeguard.integration.github.model.GitHubInstallation;
+import com.aichangeguard.integration.github.model.InstallationAccessToken;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Client for communicating with GitHub REST API with rate limit monitoring and error handling.
+ * Client for communicating with GitHub REST API with rate limit monitoring,
+ * installation token exchange, and error handling.
  */
 @Service
 public class GitHubApiClient {
@@ -19,15 +38,34 @@ public class GitHubApiClient {
 
     private final GitHubAppProperties properties;
     private final GitHubAppTokenService tokenService;
+    private final ObjectMapper objectMapper;
+    private final HttpClient httpClient;
+
+    // Per-installation lock to prevent duplicate concurrent access token requests
+    private final Map<Long, Object> installationLocks = new ConcurrentHashMap<>();
 
     // Rate limit tracking
     private final AtomicInteger rateLimitRemaining = new AtomicInteger(5000);
     private final AtomicInteger rateLimitTotal = new AtomicInteger(5000);
     private final AtomicLong rateLimitResetEpoch = new AtomicLong(0);
 
-    public GitHubApiClient(GitHubAppProperties properties, GitHubAppTokenService tokenService) {
+    @Autowired
+    public GitHubApiClient(GitHubAppProperties properties, GitHubAppTokenService tokenService, ObjectMapper objectMapper) {
+        this(properties, tokenService, objectMapper, HttpClient.newBuilder()
+                .connectTimeout(Duration.ofMillis(properties.getConnectTimeoutMs()))
+                .build());
+    }
+
+    public GitHubApiClient(
+            GitHubAppProperties properties,
+            GitHubAppTokenService tokenService,
+            ObjectMapper objectMapper,
+            HttpClient httpClient
+    ) {
         this.properties = properties;
         this.tokenService = tokenService;
+        this.objectMapper = objectMapper;
+        this.httpClient = httpClient;
     }
 
     /**
@@ -76,6 +114,279 @@ public class GitHubApiClient {
         );
     }
 
+    /**
+     * Exchanges a GitHub App JWT for a scoped installation access token via:
+     * POST /app/installations/{installation_id}/access_tokens
+     *
+     * @param installationId GitHub App installation identifier
+     * @return InstallationAccessToken containing raw token and expiration timestamp
+     */
+    public InstallationAccessToken createInstallationAccessToken(Long installationId) {
+        if (installationId == null) {
+            throw new ChangeGuardException(ErrorCode.INVALID_REQUEST, "Installation ID cannot be null");
+        }
+
+        if (isRateLimited()) {
+            throw new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "GitHub API rate limit exceeded");
+        }
+
+        String jwt;
+        try {
+            jwt = tokenService.createSignedJwt();
+        } catch (Exception e) {
+            log.warn("Cannot create GitHub App JWT for installation token exchange (installation {}): {}",
+                    installationId, e.getMessage());
+            throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "Failed to generate GitHub App JWT for token exchange: " + e.getMessage());
+        }
+
+        if (jwt == null || jwt.isBlank()) {
+            throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "GitHub App credentials are not configured");
+        }
+
+        try {
+            String url = properties.getApiBaseUrl() + "/app/installations/" + installationId + "/access_tokens";
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .header("Authorization", "Bearer " + jwt)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", "ai-changeguard")
+                    .timeout(Duration.ofMillis(properties.getReadTimeoutMs()))
+                    .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                    .build();
+
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+
+            recordRateLimitHeaders(
+                    response.headers().firstValue("x-ratelimit-limit").orElse(null),
+                    response.headers().firstValue("x-ratelimit-remaining").orElse(null),
+                    response.headers().firstValue("x-ratelimit-reset").orElse(null)
+            );
+
+            if (response.statusCode() == 401) {
+                log.warn("GitHub App authentication failed when requesting installation token for installation {}", installationId);
+                throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "GitHub App authentication failed. Check App ID and Private Key.");
+            }
+
+            if (response.statusCode() == 404) {
+                log.warn("GitHub installation {} not found on GitHub", installationId);
+                throw new ChangeGuardException(ErrorCode.RESOURCE_NOT_FOUND, "GitHub App installation not found: " + installationId);
+            }
+
+            if (response.statusCode() == 403) {
+                log.warn("Access forbidden for installation token request {}", installationId);
+                throw new ChangeGuardException(ErrorCode.FORBIDDEN, "GitHub installation " + installationId + " access forbidden.");
+            }
+
+            if (response.statusCode() != 201 && response.statusCode() != 200) {
+                log.warn("GitHub API error requesting installation token for installation {}: HTTP {}",
+                        installationId, response.statusCode());
+                throw new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "GitHub API returned error HTTP " + response.statusCode());
+            }
+
+            JsonNode root = objectMapper.readTree(response.body());
+            String token = root.path("token").asText(null);
+            String expiresAtStr = root.path("expires_at").asText(null);
+
+            if (token == null || token.isBlank()) {
+                throw new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "GitHub API response did not contain an access token.");
+            }
+
+            Instant expiresAt = expiresAtStr != null && !expiresAtStr.isBlank()
+                    ? Instant.parse(expiresAtStr)
+                    : Instant.now().plusSeconds(3600);
+
+            log.info("Successfully exchanged GitHub App JWT for installation access token (installation {})", installationId);
+            return new InstallationAccessToken(token, expiresAt);
+        } catch (ChangeGuardException cge) {
+            throw cge;
+        } catch (Exception e) {
+            log.warn("Failed to exchange installation token for installation {}: {}", installationId, e.getMessage());
+            throw new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "Failed to communicate with GitHub API: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Retrieves an installation access token, reusing cached tokens and refreshing
+     * before expiration. Thread-safe and deduplicates concurrent requests for the same installation.
+     *
+     * @param installationId GitHub App installation identifier
+     * @return valid installation access token string
+     */
+    public String getInstallationAccessToken(Long installationId) {
+        if (installationId == null) {
+            throw new ChangeGuardException(ErrorCode.INVALID_REQUEST, "Installation ID cannot be null");
+        }
+
+        // 1. Fast cache check
+        var cached = tokenService.getCachedInstallationToken(installationId);
+        if (cached.isPresent()) {
+            return cached.token();
+        }
+
+        // 2. Lock per installation to prevent duplicate simultaneous token requests
+        Object lock = installationLocks.computeIfAbsent(installationId, k -> new Object());
+        synchronized (lock) {
+            // Re-check cache inside critical section
+            cached = tokenService.getCachedInstallationToken(installationId);
+            if (cached.isPresent()) {
+                return cached.token();
+            }
+
+            InstallationAccessToken tokenData = createInstallationAccessToken(installationId);
+            tokenService.cacheInstallationToken(installationId, tokenData.token(), tokenData.expiresAt());
+            return tokenData.token();
+        }
+    }
+
+    /**
+     * Fetches repositories accessible to an installation using an Installation Access Token.
+     * GET /installation/repositories
+     */
+    public Set<String> fetchInstallationRepositories(Long installationId) {
+        if (installationId == null) {
+            return Collections.emptySet();
+        }
+
+        if (isRateLimited()) {
+            throw new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "GitHub API rate limit exceeded");
+        }
+
+        String installationToken = getInstallationAccessToken(installationId);
+        if (installationToken == null || installationToken.isBlank()) {
+            return Collections.emptySet();
+        }
+
+        try {
+            String url = properties.getApiBaseUrl() + "/installation/repositories";
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .header("Authorization", "Bearer " + installationToken)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .header("User-Agent", "ai-changeguard")
+                    .timeout(Duration.ofMillis(properties.getReadTimeoutMs()))
+                    .GET()
+                    .build();
+
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+
+            recordRateLimitHeaders(
+                    response.headers().firstValue("x-ratelimit-limit").orElse(null),
+                    response.headers().firstValue("x-ratelimit-remaining").orElse(null),
+                    response.headers().firstValue("x-ratelimit-reset").orElse(null)
+            );
+
+            if (response.statusCode() != 200) {
+                log.warn("GitHub API error fetching repositories for installation {}: HTTP {}",
+                        installationId, response.statusCode());
+                return Collections.emptySet();
+            }
+
+            JsonNode root = objectMapper.readTree(response.body());
+            JsonNode reposNode = root.path("repositories");
+            Set<String> repos = new HashSet<>();
+            if (reposNode.isArray()) {
+                for (JsonNode repo : reposNode) {
+                    String fullName = repo.path("full_name").asText(null);
+                    if (fullName != null && !fullName.isBlank()) {
+                        repos.add(fullName);
+                    }
+                }
+            }
+            return repos;
+        } catch (Exception e) {
+            log.warn("Failed to fetch repositories for installation {}: {}", installationId, e.getMessage());
+            return Collections.emptySet();
+        }
+    }
+
+    /**
+     * Fetches installation details directly from GitHub API using the signed GitHub App JWT.
+     * Returns empty if the installation is not found on GitHub or credentials are not configured.
+     */
+    public Optional<GitHubInstallation> fetchInstallation(Long installationId) {
+        if (installationId == null) {
+            return Optional.empty();
+        }
+
+        if (isRateLimited()) {
+            throw new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "GitHub API rate limit exceeded");
+        }
+
+        String jwt;
+        try {
+            jwt = tokenService.createSignedJwt();
+        } catch (Exception e) {
+            log.warn("Cannot create GitHub App JWT to fetch installation {}: {}", installationId, e.getMessage());
+            return Optional.empty();
+        }
+
+        if (jwt == null || jwt.isBlank()) {
+            return Optional.empty();
+        }
+
+        try {
+            String url = properties.getApiBaseUrl() + "/app/installations/" + installationId;
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .header("Authorization", "Bearer " + jwt)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .header("User-Agent", "ai-changeguard")
+                    .timeout(Duration.ofMillis(properties.getReadTimeoutMs()))
+                    .GET()
+                    .build();
+
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+
+            recordRateLimitHeaders(
+                    response.headers().firstValue("x-ratelimit-limit").orElse(null),
+                    response.headers().firstValue("x-ratelimit-remaining").orElse(null),
+                    response.headers().firstValue("x-ratelimit-reset").orElse(null)
+            );
+
+            if (response.statusCode() == 404) {
+                return Optional.empty();
+            }
+
+            if (response.statusCode() != 200) {
+                log.warn("GitHub API error fetching installation {}: HTTP {}", installationId, response.statusCode());
+                throw new ChangeGuardException(
+                        ErrorCode.INTEGRATION_ERROR,
+                        "GitHub API returned error HTTP " + response.statusCode()
+                );
+            }
+
+            JsonNode root = objectMapper.readTree(response.body());
+            String login = root.path("account").path("login").asText();
+            String type = root.path("account").path("type").asText("User");
+            String selection = root.path("repository_selection").asText("all");
+            boolean active = !root.path("suspended_at").isTextual();
+
+            Instant now = Instant.now();
+            return Optional.of(new GitHubInstallation(
+                    installationId,
+                    login,
+                    type,
+                    selection,
+                    active,
+                    Collections.emptySet(),
+                    now,
+                    now
+            ));
+        } catch (ChangeGuardException cge) {
+            throw cge;
+        } catch (Exception e) {
+            log.warn("Failed to fetch installation {} from GitHub API: {}", installationId, e.getMessage());
+            throw new ChangeGuardException(
+                    ErrorCode.INTEGRATION_ERROR,
+                    "Failed to communicate with GitHub API: " + e.getMessage()
+            );
+        }
+    }
+
     public record RateLimitInfo(
             int totalLimit,
             int remaining,
@@ -83,4 +394,3 @@ public class GitHubApiClient {
             boolean isThrottled
     ) {}
 }
-

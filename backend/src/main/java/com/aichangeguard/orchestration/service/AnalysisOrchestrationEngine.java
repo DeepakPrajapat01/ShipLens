@@ -3,6 +3,8 @@ package com.aichangeguard.orchestration.service;
 import com.aichangeguard.analysis.model.ParsedFileMetadata;
 import com.aichangeguard.analysis.model.SourceAnalysisReport;
 import com.aichangeguard.analysis.service.JavaSourceParser;
+import com.aichangeguard.common.error.ChangeGuardException;
+import com.aichangeguard.common.error.ErrorCode;
 import com.aichangeguard.dependency.model.DependencyGraph;
 import com.aichangeguard.dependency.model.GraphReport;
 import com.aichangeguard.dependency.model.ImpactAnalysisResult;
@@ -24,6 +26,7 @@ import com.aichangeguard.orchestration.repository.AnalysisRunRepository;
 import com.aichangeguard.repository.diff.model.ChangedFileEntry;
 import com.aichangeguard.repository.diff.model.DiffAnalysisRequest;
 import com.aichangeguard.repository.diff.model.DiffAnalysisResult;
+import com.aichangeguard.repository.diff.service.GitCommandRunner;
 import com.aichangeguard.repository.diff.service.GitDiffAnalyzer;
 import com.aichangeguard.repository.model.RepositoryInspectionReport;
 import com.aichangeguard.repository.model.RepositoryRegistrationRequest;
@@ -65,6 +68,7 @@ public class AnalysisOrchestrationEngine {
     private final RepositoryPathValidator pathValidator;
     private final RepositoryInspectionService inspectionService;
     private final GitDiffAnalyzer diffAnalyzer;
+    private final GitCommandRunner gitRunner;
     private final JavaSourceParser sourceParser;
     private final DependencyGraphBuilder graphBuilder;
     private final ImpactTraversalService impactTraversalService;
@@ -82,6 +86,7 @@ public class AnalysisOrchestrationEngine {
             RepositoryPathValidator pathValidator,
             RepositoryInspectionService inspectionService,
             GitDiffAnalyzer diffAnalyzer,
+            GitCommandRunner gitRunner,
             JavaSourceParser sourceParser,
             DependencyGraphBuilder graphBuilder,
             ImpactTraversalService impactTraversalService,
@@ -96,6 +101,7 @@ public class AnalysisOrchestrationEngine {
         this.pathValidator = pathValidator;
         this.inspectionService = inspectionService;
         this.diffAnalyzer = diffAnalyzer;
+        this.gitRunner = gitRunner;
         this.sourceParser = sourceParser;
         this.graphBuilder = graphBuilder;
         this.impactTraversalService = impactTraversalService;
@@ -151,7 +157,7 @@ public class AnalysisOrchestrationEngine {
         Path repoPath;
         try {
             // Stage 1: Validate repository path
-            repoPath = pathValidator.validatePath(Path.of(request.repositoryPath()));
+            repoPath = pathValidator.validate(request.repositoryPath());
         } catch (Exception e) {
             log.error("Repository validation failed for run {}: {}", runId, e.getMessage());
             AnalysisRun failedRun = currentRun.withFailure("Repository path validation failed: " + e.getMessage());
@@ -175,7 +181,7 @@ public class AnalysisOrchestrationEngine {
             updateStage(runId, AnalysisStage.INSPECTING_REPOSITORY, 10);
             try {
                 inspectionReport = inspectionService.inspect(
-                        new RepositoryRegistrationRequest(runId, request.repositoryPath())
+                        new RepositoryRegistrationRequest(runId, request.repositoryPath(), "Analysis-" + runId)
                 );
             } catch (Exception e) {
                 log.warn("Repository inspection failed in run {}: {}", runId, e.getMessage());
@@ -195,11 +201,35 @@ public class AnalysisOrchestrationEngine {
                 return failedRun;
             }
 
+            SourceAnalysisReport baseSourceReport = null;
             // Stage 4: Parse relevant Java sources
             updateStage(runId, AnalysisStage.PARSING_SOURCES, 35);
             try {
                 List<String> javaFilesToParse = discoverJavaFiles(repoPath, inspectionReport, diffResult);
                 sourceReport = sourceParser.parseRepository(repoPath, javaFilesToParse);
+
+                // Parse base revision sources to compare AST differences
+                List<ParsedFileMetadata> baseParsedFiles = new ArrayList<>();
+                List<com.aichangeguard.analysis.model.ParsingDiagnostic> baseDiagnostics = new ArrayList<>();
+                for (String relPath : javaFilesToParse) {
+                    gitRunner.showFileAtRevision(repoPath, request.baseRevision(), relPath)
+                            .ifPresent(content -> {
+                                ParsedFileMetadata meta = sourceParser.parseSource(relPath, content);
+                                baseParsedFiles.add(meta);
+                                baseDiagnostics.addAll(meta.diagnostics());
+                            });
+                }
+                baseSourceReport = new SourceAnalysisReport(
+                        request.repositoryPath(),
+                        baseParsedFiles.size(),
+                        baseParsedFiles.size(),
+                        0,
+                        100.0,
+                        baseParsedFiles,
+                        baseDiagnostics,
+                        java.time.Instant.now(),
+                        Collections.emptyList()
+                );
             } catch (Exception e) {
                 log.warn("Java source parsing encountered errors in run {}: {}", runId, e.getMessage());
                 warnings.add("Source parsing limitation: " + e.getMessage());
@@ -211,13 +241,13 @@ public class AnalysisOrchestrationEngine {
                 List<ParsedFileMetadata> parsedFiles = (sourceReport != null && sourceReport.parsedFiles() != null)
                         ? sourceReport.parsedFiles() : Collections.emptyList();
                 graph = graphBuilder.buildGraph(parsedFiles);
-                graphReport = graph.generateReport(0);
+                graphReport = graph.generateReport();
 
                 // Traverse impact for candidate changed methods
                 List<String> changedSymbols = extractChangedSymbols(diffResult, parsedFiles);
                 for (String symbol : changedSymbols) {
                     try {
-                        ImpactAnalysisResult impact = impactTraversalService.traverseImpact(graph, symbol, 10);
+                        ImpactAnalysisResult impact = impactTraversalService.findAffectedCallers(graph, symbol, 10);
                         impactResults.add(impact);
                     } catch (Exception ex) {
                         log.debug("Traversal failed for symbol '{}': {}", symbol, ex.getMessage());
@@ -235,7 +265,7 @@ public class AnalysisOrchestrationEngine {
                         request.repositoryPath(),
                         request.baseRevision(),
                         request.targetRevision(),
-                        sourceReport,
+                        baseSourceReport != null ? baseSourceReport : sourceReport,
                         sourceReport
                 );
             } catch (Exception e) {
@@ -250,7 +280,7 @@ public class AnalysisOrchestrationEngine {
                         request.repositoryPath(),
                         request.baseRevision(),
                         request.targetRevision(),
-                        sourceReport,
+                        baseSourceReport != null ? baseSourceReport : sourceReport,
                         sourceReport
                 );
             } catch (Exception e) {
@@ -285,18 +315,18 @@ public class AnalysisOrchestrationEngine {
                 if (testSelectionReport != null && testSelectionReport.selectedTests() != null
                         && !testSelectionReport.selectedTests().isEmpty()) {
                     List<String> testNames = testSelectionReport.selectedTests().stream()
-                            .map(SelectedTest::testIdentifier)
+                            .map(t -> (t.testMethod() != null && !t.testMethod().isBlank()) ? t.displayName() : t.testClass())
                             .toList();
 
-                    TestExecutionRequest execRequest = new TestExecutionRequest(
-                            runId,
-                            request.repositoryPath(),
-                            testNames,
-                            dockerProperties.getDefaultTimeoutSeconds(),
-                            dockerProperties.getDefaultCpuLimit(),
-                            dockerProperties.getDefaultMemoryLimit(),
-                            dockerProperties.isNetworkDisabled()
-                    );
+                    TestExecutionRequest execRequest = TestExecutionRequest.builder(runId, request.repositoryPath())
+                            .revisionSha(request.targetRevision())
+                            .selectedTests(testNames)
+                            .timeoutSeconds(dockerProperties.getDefaultTimeoutSeconds())
+                            .cpuLimit(dockerProperties.getDefaultCpuLimit())
+                            .memoryLimit(dockerProperties.getDefaultMemoryLimit())
+                            .networkDisabled(dockerProperties.isNetworkDisabled())
+                            .dockerImage(dockerProperties.getImage())
+                            .build();
                     testExecutionResult = dockerExecutionEngine.executeTests(execRequest);
                 }
             }
@@ -347,9 +377,205 @@ public class AnalysisOrchestrationEngine {
 
     private void updateStage(String runId, AnalysisStage stage, int progress) {
         runRepository.findById(runId).ifPresent(run -> {
+            if (run.status() == AnalysisRunStatus.CANCELLED) {
+                return;
+            }
             AnalysisRun updated = run.withProgress(stage, progress);
             runRepository.save(updated);
         });
+    }
+
+    /**
+     * Cancels an active or pending analysis run.
+     */
+    public AnalysisRun cancelAnalysis(String runId) {
+        AnalysisRun run = runRepository.findById(runId)
+                .orElseThrow(() -> new ChangeGuardException(
+                        ErrorCode.RESOURCE_NOT_FOUND,
+                        "Analysis run not found: " + runId
+                ));
+
+        if (run.status() == AnalysisRunStatus.COMPLETED || run.status() == AnalysisRunStatus.FAILED || run.status() == AnalysisRunStatus.CANCELLED) {
+            return run;
+        }
+
+        AnalysisRun cancelled = run.withCancelled();
+        runRepository.save(cancelled);
+        log.info("Analysis run {} was cancelled by user request", runId);
+        return cancelled;
+    }
+
+    /**
+     * Reconstructs or extracts the dependency graph representation for a run.
+     */
+    public com.aichangeguard.orchestration.model.DependencyGraphDto getGraphForRun(String runId, boolean changedOnly) {
+        AnalysisRun run = runRepository.findById(runId)
+                .orElseThrow(() -> new ChangeGuardException(
+                        ErrorCode.RESOURCE_NOT_FOUND,
+                        "Analysis run not found: " + runId
+                ));
+
+        List<com.aichangeguard.orchestration.model.GraphNodeDto> nodeDtos = new ArrayList<>();
+        List<com.aichangeguard.orchestration.model.GraphEdgeDto> edgeDtos = new ArrayList<>();
+        List<com.aichangeguard.orchestration.model.UnresolvedInvocationDto> unresolvedDtos = new ArrayList<>();
+
+        if (run.sourceReport() != null && run.sourceReport().parsedFiles() != null && !run.sourceReport().parsedFiles().isEmpty()) {
+            com.aichangeguard.dependency.model.DependencyGraph graph = graphBuilder.buildGraph(run.sourceReport().parsedFiles());
+
+            Set<String> targetNodeIds = new HashSet<>();
+            if (changedOnly && run.diffResult() != null) {
+                List<String> changed = extractChangedSymbols(run.diffResult(), run.sourceReport().parsedFiles());
+                targetNodeIds.addAll(changed);
+                // Also add direct 1-hop callers
+                for (String sym : changed) {
+                    for (var edge : graph.getIncomingEdges(sym)) {
+                        targetNodeIds.add(edge.sourceNodeId());
+                    }
+                    for (var edge : graph.getOutgoingEdges(sym)) {
+                        targetNodeIds.add(edge.targetNodeId());
+                    }
+                }
+            }
+
+            for (var node : graph.getNodes().values()) {
+                if (changedOnly && !targetNodeIds.isEmpty() && !targetNodeIds.contains(node.id())) {
+                    continue;
+                }
+                nodeDtos.add(new com.aichangeguard.orchestration.model.GraphNodeDto(
+                        node.id(),
+                        node.kind() != null ? node.kind().name() : "UNKNOWN",
+                        node.qualifiedName(),
+                        node.simpleName(),
+                        node.parentTypeId(),
+                        node.sourceRange(),
+                        node.metadata()
+                ));
+
+                for (var edge : graph.getOutgoingEdges(node.id())) {
+                    if (changedOnly && !targetNodeIds.isEmpty() && !targetNodeIds.contains(edge.targetNodeId())) {
+                        continue;
+                    }
+                    edgeDtos.add(new com.aichangeguard.orchestration.model.GraphEdgeDto(
+                            edge.sourceNodeId(),
+                            edge.targetNodeId(),
+                            edge.type() != null ? edge.type().name() : "CALLS",
+                            edge.resolutionStatus() != null ? edge.resolutionStatus().name() : "RESOLVED",
+                            edge.evidence(),
+                            edge.callSite()
+                    ));
+                }
+            }
+
+            for (var inv : graph.getUnresolvedInvocations()) {
+                if (changedOnly && !targetNodeIds.isEmpty() && !targetNodeIds.contains(inv.callerMethodId())) {
+                    continue;
+                }
+                unresolvedDtos.add(new com.aichangeguard.orchestration.model.UnresolvedInvocationDto(
+                        inv.callerMethodId(),
+                        inv.invokedName(),
+                        inv.invokedScope(),
+                        inv.reason(),
+                        inv.callSite()
+                ));
+            }
+        }
+
+        return new com.aichangeguard.orchestration.model.DependencyGraphDto(
+                runId,
+                nodeDtos,
+                edgeDtos,
+                run.graphReport(),
+                unresolvedDtos
+        );
+    }
+
+    /**
+     * Returns detailed stage-by-stage progression breakdown for an analysis run.
+     */
+    public List<com.aichangeguard.orchestration.model.AnalysisStageDetailDto> getStagesForRun(String runId) {
+        AnalysisRun run = runRepository.findById(runId)
+                .orElseThrow(() -> new ChangeGuardException(
+                        ErrorCode.RESOURCE_NOT_FOUND,
+                        "Analysis run not found: " + runId
+                ));
+
+        AnalysisStage[] orderedStages = {
+                AnalysisStage.INITIALIZING,
+                AnalysisStage.INSPECTING_REPOSITORY,
+                AnalysisStage.ANALYZING_DIFF,
+                AnalysisStage.PARSING_SOURCES,
+                AnalysisStage.BUILDING_DEPENDENCY_GRAPH,
+                AnalysisStage.ANALYZING_API_IMPACT,
+                AnalysisStage.ANALYZING_DATABASE_IMPACT,
+                AnalysisStage.SELECTING_TESTS,
+                AnalysisStage.EXECUTING_TESTS,
+                AnalysisStage.ASSESSING_RISK,
+                AnalysisStage.COMPLETED
+        };
+
+        List<com.aichangeguard.orchestration.model.AnalysisStageDetailDto> details = new ArrayList<>();
+        int currentOrdinal = run.stage().ordinal();
+
+        for (AnalysisStage st : orderedStages) {
+            String status;
+            int pct;
+            if (run.status() == AnalysisRunStatus.COMPLETED) {
+                status = "COMPLETED";
+                pct = 100;
+            } else if (run.status() == AnalysisRunStatus.FAILED || run.status() == AnalysisRunStatus.CANCELLED) {
+                if (st == run.stage()) {
+                    status = run.status().name();
+                    pct = run.progressPercent();
+                } else if (st.ordinal() < currentOrdinal) {
+                    status = "COMPLETED";
+                    pct = 100;
+                } else {
+                    status = "SKIPPED";
+                    pct = 0;
+                }
+            } else { // PENDING or RUNNING
+                if (st == run.stage()) {
+                    status = "RUNNING";
+                    pct = run.progressPercent();
+                } else if (st.ordinal() < currentOrdinal) {
+                    status = "COMPLETED";
+                    pct = 100;
+                } else {
+                    status = "PENDING";
+                    pct = 0;
+                }
+            }
+
+            details.add(new com.aichangeguard.orchestration.model.AnalysisStageDetailDto(
+                    st,
+                    st.name(),
+                    status,
+                    pct,
+                    getStageDescription(st),
+                    run.startedAt(),
+                    st == AnalysisStage.COMPLETED ? run.completedAt() : null,
+                    null
+            ));
+        }
+
+        return details;
+    }
+
+    private String getStageDescription(AnalysisStage stage) {
+        return switch (stage) {
+            case INITIALIZING -> "Validating input parameters and repository paths";
+            case INSPECTING_REPOSITORY -> "Scanning project layout, Maven POM, and Java source files";
+            case ANALYZING_DIFF -> "Computing Git diff and identifying changed symbols and hunks";
+            case PARSING_SOURCES -> "Deterministic AST parsing of changed Java classes";
+            case BUILDING_DEPENDENCY_GRAPH -> "Building caller/callee directed dependency graph";
+            case ANALYZING_API_IMPACT -> "Detecting REST API endpoint contract modifications";
+            case ANALYZING_DATABASE_IMPACT -> "Detecting JPA entity, column, and Flyway migration changes";
+            case SELECTING_TESTS -> "Selecting impacted tests using graph reachability";
+            case EXECUTING_TESTS -> "Running selected tests in isolated Docker container";
+            case ASSESSING_RISK -> "Synthesizing evidence and computing risk scores";
+            case COMPLETED -> "Analysis pipeline complete";
+            case FAILED -> "Analysis pipeline encountered an error";
+        };
     }
 
     private List<String> discoverJavaFiles(Path repoPath, RepositoryInspectionReport inspection, DiffAnalysisResult diff) {
@@ -365,7 +591,7 @@ public class AnalysisOrchestrationEngine {
         }
 
         // 2. Discover all .java files under repository source directories
-        if (files.isEmpty() && Files.isDirectory(repoPath)) {
+        if (Files.isDirectory(repoPath)) {
             try (Stream<Path> walk = Files.walk(repoPath, 15)) {
                 walk.filter(Files::isRegularFile)
                         .filter(p -> p.getFileName().toString().endsWith(".java"))
@@ -385,7 +611,7 @@ public class AnalysisOrchestrationEngine {
         if (diff != null && diff.changedFiles() != null) {
             for (ChangedFileEntry file : diff.changedFiles()) {
                 if (file.candidateMethods() != null) {
-                    file.candidateMethods().forEach(m -> symbols.add(m.methodName()));
+                    file.candidateMethods().forEach(m -> symbols.add(m.candidateName()));
                 }
             }
         }

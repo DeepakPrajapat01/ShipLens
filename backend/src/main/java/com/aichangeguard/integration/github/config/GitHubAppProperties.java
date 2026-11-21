@@ -79,12 +79,34 @@ public class GitHubAppProperties {
         this.connectTimeoutMs = connectTimeoutMs;
     }
 
+    /** GitHub App public slug/name used to construct the installation URL. */
+    private String appName = "ai-changeguard";
+
+    /** Explicit GitHub App installation URL override. If blank, constructed from appName. */
+    private String installUrl = "";
+
     public int getReadTimeoutMs() {
         return readTimeoutMs;
     }
 
     public void setReadTimeoutMs(int readTimeoutMs) {
         this.readTimeoutMs = readTimeoutMs;
+    }
+
+    public String getAppName() {
+        return appName;
+    }
+
+    public void setAppName(String appName) {
+        this.appName = appName;
+    }
+
+    public String getInstallUrl() {
+        return installUrl;
+    }
+
+    public void setInstallUrl(String installUrl) {
+        this.installUrl = installUrl;
     }
 }
 
