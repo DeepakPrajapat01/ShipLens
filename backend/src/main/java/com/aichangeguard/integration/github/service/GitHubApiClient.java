@@ -395,7 +395,8 @@ public class GitHubApiClient {
 
     /**
      * Fetches installation details directly from GitHub API using the signed GitHub App JWT.
-     * Returns empty if the installation is not found on GitHub or credentials are not configured.
+     * Returns empty only when GitHub responds with HTTP 404 for the requested installation.
+     * Missing or invalid GitHub App credentials propagate as {@link ChangeGuardException}.
      */
     public Optional<GitHubInstallation> fetchInstallation(Long installationId) {
         if (installationId == null) {
@@ -406,16 +407,30 @@ public class GitHubApiClient {
             throw new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "GitHub API rate limit exceeded");
         }
 
+        if (properties.getAppId() == null || properties.getAppId().isBlank()) {
+            log.warn("GitHub App ID is not configured when fetching installation {}", installationId);
+            throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "GitHub App ID is not configured.");
+        }
+
+        if (properties.getPrivateKeyPem() == null || properties.getPrivateKeyPem().isBlank()) {
+            log.warn("GitHub App private key is not configured when fetching installation {}", installationId);
+            throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "GitHub App private key is not configured.");
+        }
+
         String jwt;
         try {
             jwt = tokenService.createSignedJwt();
+        } catch (ChangeGuardException cge) {
+            log.warn("Cannot create GitHub App JWT to fetch installation {}: {}", installationId, cge.getMessage());
+            throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "GitHub App authentication configuration is invalid.");
         } catch (Exception e) {
             log.warn("Cannot create GitHub App JWT to fetch installation {}: {}", installationId, e.getMessage());
-            return Optional.empty();
+            throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "Failed to generate GitHub App authentication token.");
         }
 
         if (jwt == null || jwt.isBlank()) {
-            return Optional.empty();
+            log.warn("Generated GitHub App JWT was blank when fetching installation {}", installationId);
+            throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "GitHub App credentials are not configured.");
         }
 
         try {
@@ -440,6 +455,22 @@ public class GitHubApiClient {
 
             if (response.statusCode() == 404) {
                 return Optional.empty();
+            }
+
+            if (response.statusCode() == 401) {
+                log.warn("GitHub App authentication failed when fetching installation {}", installationId);
+                throw new ChangeGuardException(
+                        ErrorCode.UNAUTHORIZED,
+                        "GitHub App authentication failed. Check App ID and Private Key."
+                );
+            }
+
+            if (response.statusCode() == 403) {
+                log.warn("Access forbidden when fetching GitHub installation {}", installationId);
+                throw new ChangeGuardException(
+                        ErrorCode.FORBIDDEN,
+                        "GitHub installation " + installationId + " access forbidden."
+                );
             }
 
             if (response.statusCode() != 200) {

@@ -292,6 +292,23 @@ class GitHubInstallationControllerTest {
     }
 
     @Test
+    @DisplayName("POST /verify surfaces UNAUTHORIZED instead of RESOURCE_NOT_FOUND when GitHub App credentials are invalid")
+    void testVerifyInstallationInvalidCredentialsNotMaskedAsNotFound() throws Exception {
+        when(apiClient.fetchInstallation(eq(189447675L)))
+                .thenThrow(new ChangeGuardException(ErrorCode.UNAUTHORIZED, "GitHub App authentication configuration is invalid."));
+
+        String state = callbackStateStore.issueState(ALICE_ID);
+        GitHubInstallationVerifyRequest req = new GitHubInstallationVerifyRequest(189447675L, "install", state);
+
+        mockMvc.perform(post("/api/v1/integrations/github/verify")
+                        .header("Authorization", aliceToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(req)))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
+    }
+
+    @Test
     @DisplayName("POST /verify rejects claiming an installation belonging to another tenant with 404 (non-disclosure)")
     void testVerifyInstallationAnotherTenantForbidden() throws Exception {
         // Bob owns installation 77777L

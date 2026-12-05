@@ -434,6 +434,86 @@ class GitHubApiClientTest {
                 .isEqualTo("https://api.github.test/repos/acme/payments/check-runs/987654");
     }
 
+    @Test
+    @DisplayName("fetchInstallation throws UNAUTHORIZED when GITHUB_APP_ID is missing")
+    void fetchInstallationRejectsMissingAppId() {
+        properties.setAppId("  ");
+
+        assertThatThrownBy(() -> apiClient.fetchInstallation(189447675L))
+                .isInstanceOf(ChangeGuardException.class)
+                .satisfies(ex -> {
+                    ChangeGuardException cge = (ChangeGuardException) ex;
+                    assertThat(cge.getErrorCode()).isEqualTo(ErrorCode.UNAUTHORIZED);
+                    assertThat(cge.getMessage()).contains("GitHub App ID is not configured");
+                });
+    }
+
+    @Test
+    @DisplayName("fetchInstallation throws UNAUTHORIZED when private key PEM is missing")
+    void fetchInstallationRejectsMissingPrivateKey() {
+        properties.setPrivateKeyPem("");
+
+        assertThatThrownBy(() -> apiClient.fetchInstallation(189447675L))
+                .isInstanceOf(ChangeGuardException.class)
+                .satisfies(ex -> {
+                    ChangeGuardException cge = (ChangeGuardException) ex;
+                    assertThat(cge.getErrorCode()).isEqualTo(ErrorCode.UNAUTHORIZED);
+                    assertThat(cge.getMessage()).contains("GitHub App private key is not configured");
+                });
+    }
+
+    @Test
+    @DisplayName("fetchInstallation throws UNAUTHORIZED when private key PEM is invalid")
+    void fetchInstallationRejectsInvalidPrivateKey() {
+        properties.setPrivateKeyPem("not-a-valid-pem-key");
+
+        assertThatThrownBy(() -> apiClient.fetchInstallation(189447675L))
+                .isInstanceOf(ChangeGuardException.class)
+                .satisfies(ex -> {
+                    ChangeGuardException cge = (ChangeGuardException) ex;
+                    assertThat(cge.getErrorCode()).isEqualTo(ErrorCode.UNAUTHORIZED);
+                    assertThat(cge.getMessage()).contains("authentication configuration is invalid");
+                    assertThat(cge.getMessage()).doesNotContain("not-a-valid-pem-key");
+                });
+    }
+
+    @Test
+    @DisplayName("fetchInstallation returns empty only on genuine GitHub HTTP 404")
+    void fetchInstallationReturnsEmptyOn404() throws Exception {
+        HttpResponse<String> mockResponse = mockResponse(404, "{\"message\":\"Not Found\"}", Map.of());
+        doReturn(mockResponse).when(mockHttpClient).send(any(), any());
+
+        assertThat(apiClient.fetchInstallation(189447675L)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("fetchInstallation throws UNAUTHORIZED on GitHub HTTP 401")
+    void fetchInstallationThrowsUnauthorizedOn401() throws Exception {
+        HttpResponse<String> mockResponse = mockResponse(401, "{\"message\":\"Bad credentials\"}", Map.of());
+        doReturn(mockResponse).when(mockHttpClient).send(any(), any());
+
+        assertThatThrownBy(() -> apiClient.fetchInstallation(189447675L))
+                .isInstanceOf(ChangeGuardException.class)
+                .satisfies(ex -> {
+                    ChangeGuardException cge = (ChangeGuardException) ex;
+                    assertThat(cge.getErrorCode()).isEqualTo(ErrorCode.UNAUTHORIZED);
+                });
+    }
+
+    @Test
+    @DisplayName("fetchInstallation throws FORBIDDEN on GitHub HTTP 403")
+    void fetchInstallationThrowsForbiddenOn403() throws Exception {
+        HttpResponse<String> mockResponse = mockResponse(403, "{\"message\":\"Forbidden\"}", Map.of());
+        doReturn(mockResponse).when(mockHttpClient).send(any(), any());
+
+        assertThatThrownBy(() -> apiClient.fetchInstallation(189447675L))
+                .isInstanceOf(ChangeGuardException.class)
+                .satisfies(ex -> {
+                    ChangeGuardException cge = (ChangeGuardException) ex;
+                    assertThat(cge.getErrorCode()).isEqualTo(ErrorCode.FORBIDDEN);
+                });
+    }
+
     @SuppressWarnings("unchecked")
     private HttpResponse<String> mockResponse(int statusCode, String body, Map<String, List<String>> headerMap) {
         HttpResponse<String> response = mock(HttpResponse.class);
