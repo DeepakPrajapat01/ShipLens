@@ -1,11 +1,14 @@
 package com.aichangeguard.security.store;
 
+import com.aichangeguard.common.persistence.DatabaseDialect;
 import com.aichangeguard.security.model.User;
 import com.aichangeguard.security.model.UserRole;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
+
+import javax.sql.DataSource;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -24,29 +27,41 @@ public class UserStore {
     private static final Logger log = LoggerFactory.getLogger(UserStore.class);
 
     private final JdbcClient jdbcClient;
+    private final boolean postgreSql;
     private final Map<String, User> cacheById = new ConcurrentHashMap<>();
     private final Map<String, String> idByEmail = new ConcurrentHashMap<>();
 
-    public UserStore(JdbcClient jdbcClient) {
+    public UserStore(JdbcClient jdbcClient, DataSource dataSource) {
         this.jdbcClient = jdbcClient;
+        this.postgreSql = DatabaseDialect.isPostgreSql(dataSource);
     }
 
     public User save(User user) {
         if (user == null || user.id() == null) {
-            return null;
+            throw new IllegalArgumentException("User and user id must not be null");
         }
 
-        cacheById.put(user.id(), user);
-        idByEmail.put(user.email().toLowerCase(), user.id());
+        String normalizedEmail = user.email().toLowerCase();
+        String sql = postgreSql ? """
+                INSERT INTO users (id, email, password_hash, display_name, role, is_active, created_at, updated_at)
+                VALUES (:id, :email, :passwordHash, :displayName, :role, :isActive, :created, :updated)
+                ON CONFLICT (id) DO UPDATE SET
+                    email = EXCLUDED.email,
+                    password_hash = EXCLUDED.password_hash,
+                    display_name = EXCLUDED.display_name,
+                    role = EXCLUDED.role,
+                    is_active = EXCLUDED.is_active,
+                    updated_at = EXCLUDED.updated_at
+                """ : """
+                MERGE INTO users (id, email, password_hash, display_name, role, is_active, created_at, updated_at)
+                KEY(id)
+                VALUES (:id, :email, :passwordHash, :displayName, :role, :isActive, :created, :updated)
+                """;
 
         try {
-            jdbcClient.sql("""
-                    MERGE INTO users (id, email, password_hash, display_name, role, is_active, created_at, updated_at)
-                    KEY(id)
-                    VALUES (:id, :email, :passwordHash, :displayName, :role, :isActive, :created, :updated)
-                    """)
+            jdbcClient.sql(sql)
                     .param("id", user.id())
-                    .param("email", user.email().toLowerCase())
+                    .param("email", normalizedEmail)
                     .param("passwordHash", user.passwordHash())
                     .param("displayName", user.displayName())
                     .param("role", user.role().name())
@@ -54,10 +69,13 @@ public class UserStore {
                     .param("created", Timestamp.from(user.createdAt()))
                     .param("updated", Timestamp.from(user.updatedAt()))
                     .update();
-        } catch (Exception e) {
-            log.warn("Relational user persistence warning for {}: {}", user.id(), e.getMessage());
+        } catch (RuntimeException e) {
+            log.error("Failed to persist user id={}: {}", user.id(), e.getMessage());
+            throw e;
         }
 
+        cacheById.put(user.id(), user);
+        idByEmail.put(normalizedEmail, user.id());
         return user;
     }
 
@@ -68,19 +86,15 @@ public class UserStore {
             return Optional.of(cacheById.get(id));
         }
 
-        try {
-            return jdbcClient.sql("SELECT * FROM users WHERE id = :id")
-                    .param("id", id)
-                    .query((rs, rowNum) -> mapRow(rs))
-                    .optional()
-                    .map(u -> {
-                        cacheById.put(u.id(), u);
-                        idByEmail.put(u.email().toLowerCase(), u.id());
-                        return u;
-                    });
-        } catch (Exception e) {
-            return Optional.empty();
-        }
+        return jdbcClient.sql("SELECT * FROM users WHERE id = :id")
+                .param("id", id)
+                .query((rs, rowNum) -> mapRow(rs))
+                .optional()
+                .map(u -> {
+                    cacheById.put(u.id(), u);
+                    idByEmail.put(u.email().toLowerCase(), u.id());
+                    return u;
+                });
     }
 
     public Optional<User> findByEmail(String email) {
@@ -91,19 +105,15 @@ public class UserStore {
             return findById(idByEmail.get(normalized));
         }
 
-        try {
-            return jdbcClient.sql("SELECT * FROM users WHERE email = :email")
-                    .param("email", normalized)
-                    .query((rs, rowNum) -> mapRow(rs))
-                    .optional()
-                    .map(u -> {
-                        cacheById.put(u.id(), u);
-                        idByEmail.put(u.email().toLowerCase(), u.id());
-                        return u;
-                    });
-        } catch (Exception e) {
-            return Optional.empty();
-        }
+        return jdbcClient.sql("SELECT * FROM users WHERE email = :email")
+                .param("email", normalized)
+                .query((rs, rowNum) -> mapRow(rs))
+                .optional()
+                .map(u -> {
+                    cacheById.put(u.id(), u);
+                    idByEmail.put(u.email().toLowerCase(), u.id());
+                    return u;
+                });
     }
 
     public boolean existsByEmail(String email) {
@@ -111,26 +121,27 @@ public class UserStore {
     }
 
     public List<User> findAll() {
-        try {
-            List<User> list = jdbcClient.sql("SELECT * FROM users ORDER BY created_at ASC")
-                    .query((rs, rowNum) -> mapRow(rs))
-                    .list();
+        List<User> list = jdbcClient.sql("SELECT * FROM users ORDER BY created_at ASC")
+                .query((rs, rowNum) -> mapRow(rs))
+                .list();
 
-            for (User u : list) {
-                cacheById.putIfAbsent(u.id(), u);
-                idByEmail.putIfAbsent(u.email().toLowerCase(), u.id());
-            }
-        } catch (Exception ignored) {}
+        for (User u : list) {
+            cacheById.put(u.id(), u);
+            idByEmail.put(u.email().toLowerCase(), u.id());
+        }
 
-        return List.copyOf(cacheById.values());
+        return list;
     }
 
     public void clear() {
+        jdbcClient.sql("DELETE FROM users").update();
         cacheById.clear();
         idByEmail.clear();
-        try {
-            jdbcClient.sql("DELETE FROM users").update();
-        } catch (Exception ignored) {}
+    }
+
+    public void evictCache() {
+        cacheById.clear();
+        idByEmail.clear();
     }
 
     private User mapRow(ResultSet rs) throws SQLException {

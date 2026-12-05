@@ -1,5 +1,6 @@
 package com.aichangeguard.integration.github.store;
 
+import com.aichangeguard.common.persistence.DatabaseDialect;
 import com.aichangeguard.integration.github.model.GitHubInstallation;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -7,6 +8,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
+
+import javax.sql.DataSource;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -29,38 +32,65 @@ public class GitHubInstallationStore {
 
     private final JdbcClient jdbcClient;
     private final ObjectMapper objectMapper;
+    private final boolean postgreSql;
     private final Map<Long, GitHubInstallation> cache = new ConcurrentHashMap<>();
 
-    public GitHubInstallationStore(JdbcClient jdbcClient, ObjectMapper objectMapper) {
+    public GitHubInstallationStore(JdbcClient jdbcClient, ObjectMapper objectMapper, DataSource dataSource) {
         this.jdbcClient = jdbcClient;
         this.objectMapper = objectMapper;
+        this.postgreSql = DatabaseDialect.isPostgreSql(dataSource);
     }
 
     public GitHubInstallation save(GitHubInstallation installation) {
         if (installation == null || installation.installationId() == null) {
-            return null;
+            throw new IllegalArgumentException("GitHubInstallation and installationId must not be null");
         }
 
-        cache.put(installation.installationId(), installation);
-
+        final String reposJson;
         try {
-            String reposJson = installation.permittedRepositories() != null
+            reposJson = installation.permittedRepositories() != null
                     ? objectMapper.writeValueAsString(installation.permittedRepositories())
                     : "[]";
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to serialize permitted repositories for installation "
+                    + installation.installationId(), e);
+        }
 
-            jdbcClient.sql("""
-                    MERGE INTO github_installations (
-                        installation_id, owner_id, account_login, account_type,
-                        repository_selection, active, permitted_repositories_json,
-                        created_at, updated_at
-                    )
-                    KEY(installation_id)
-                    VALUES (
-                        :instId, :ownerId, :login, :type,
-                        :selection, :active, :reposJson,
-                        :createdAt, :updatedAt
-                    )
-                    """)
+        String sql = postgreSql ? """
+                INSERT INTO github_installations (
+                    installation_id, owner_id, account_login, account_type,
+                    repository_selection, active, permitted_repositories_json,
+                    created_at, updated_at
+                )
+                VALUES (
+                    :instId, :ownerId, :login, :type,
+                    :selection, :active, :reposJson,
+                    :createdAt, :updatedAt
+                )
+                ON CONFLICT (installation_id) DO UPDATE SET
+                    owner_id = EXCLUDED.owner_id,
+                    account_login = EXCLUDED.account_login,
+                    account_type = EXCLUDED.account_type,
+                    repository_selection = EXCLUDED.repository_selection,
+                    active = EXCLUDED.active,
+                    permitted_repositories_json = EXCLUDED.permitted_repositories_json,
+                    updated_at = EXCLUDED.updated_at
+                """ : """
+                MERGE INTO github_installations (
+                    installation_id, owner_id, account_login, account_type,
+                    repository_selection, active, permitted_repositories_json,
+                    created_at, updated_at
+                )
+                KEY(installation_id)
+                VALUES (
+                    :instId, :ownerId, :login, :type,
+                    :selection, :active, :reposJson,
+                    :createdAt, :updatedAt
+                )
+                """;
+
+        try {
+            jdbcClient.sql(sql)
                     .param("instId", installation.installationId())
                     .param("ownerId", installation.ownerId())
                     .param("login", installation.accountLogin())
@@ -71,11 +101,13 @@ public class GitHubInstallationStore {
                     .param("createdAt", Timestamp.from(installation.createdAt()))
                     .param("updatedAt", Timestamp.from(installation.updatedAt()))
                     .update();
-        } catch (Exception e) {
-            log.warn("Relational GitHub installation persistence warning for {}: {}",
+        } catch (RuntimeException e) {
+            log.error("Failed to persist GitHub installation id={}: {}",
                     installation.installationId(), e.getMessage());
+            throw e;
         }
 
+        cache.put(installation.installationId(), installation);
         return installation;
     }
 
@@ -88,18 +120,14 @@ public class GitHubInstallationStore {
             return Optional.of(cache.get(installationId));
         }
 
-        try {
-            return jdbcClient.sql("SELECT * FROM github_installations WHERE installation_id = :id")
-                    .param("id", installationId)
-                    .query((rs, rowNum) -> mapRow(rs))
-                    .optional()
-                    .map(inst -> {
-                        cache.put(inst.installationId(), inst);
-                        return inst;
-                    });
-        } catch (Exception e) {
-            return Optional.empty();
-        }
+        return jdbcClient.sql("SELECT * FROM github_installations WHERE installation_id = :id")
+                .param("id", installationId)
+                .query((rs, rowNum) -> mapRow(rs))
+                .optional()
+                .map(inst -> {
+                    cache.put(inst.installationId(), inst);
+                    return inst;
+                });
     }
 
     public Optional<GitHubInstallation> findByOwnerId(String ownerId) {
@@ -114,32 +142,26 @@ public class GitHubInstallationStore {
             }
         }
 
-        try {
-            return jdbcClient.sql("SELECT * FROM github_installations WHERE owner_id = :ownerId AND active = TRUE ORDER BY updated_at DESC")
-                    .param("ownerId", ownerId)
-                    .query((rs, rowNum) -> mapRow(rs))
-                    .optional()
-                    .map(inst -> {
-                        cache.put(inst.installationId(), inst);
-                        return inst;
-                    });
-        } catch (Exception e) {
-            return Optional.empty();
-        }
+        return jdbcClient.sql("SELECT * FROM github_installations WHERE owner_id = :ownerId AND active = TRUE ORDER BY updated_at DESC")
+                .param("ownerId", ownerId)
+                .query((rs, rowNum) -> mapRow(rs))
+                .optional()
+                .map(inst -> {
+                    cache.put(inst.installationId(), inst);
+                    return inst;
+                });
     }
 
     public List<GitHubInstallation> findAll() {
-        try {
-            List<GitHubInstallation> dbList = jdbcClient.sql("SELECT * FROM github_installations ORDER BY updated_at DESC")
-                    .query((rs, rowNum) -> mapRow(rs))
-                    .list();
+        List<GitHubInstallation> dbList = jdbcClient.sql("SELECT * FROM github_installations ORDER BY updated_at DESC")
+                .query((rs, rowNum) -> mapRow(rs))
+                .list();
 
-            for (GitHubInstallation inst : dbList) {
-                cache.putIfAbsent(inst.installationId(), inst);
-            }
-        } catch (Exception ignored) {}
+        for (GitHubInstallation inst : dbList) {
+            cache.put(inst.installationId(), inst);
+        }
 
-        return List.copyOf(cache.values());
+        return dbList;
     }
 
     public boolean deleteById(Long installationId) {
@@ -147,22 +169,20 @@ public class GitHubInstallationStore {
             return false;
         }
 
+        int rows = jdbcClient.sql("DELETE FROM github_installations WHERE installation_id = :id")
+                .param("id", installationId)
+                .update();
         boolean removed = cache.remove(installationId) != null;
-        try {
-            int rows = jdbcClient.sql("DELETE FROM github_installations WHERE installation_id = :id")
-                    .param("id", installationId)
-                    .update();
-            return rows > 0 || removed;
-        } catch (Exception e) {
-            return removed;
-        }
+        return rows > 0 || removed;
     }
 
     public void clear() {
+        jdbcClient.sql("DELETE FROM github_installations").update();
         cache.clear();
-        try {
-            jdbcClient.sql("DELETE FROM github_installations").update();
-        } catch (Exception ignored) {}
+    }
+
+    public void evictCache() {
+        cache.clear();
     }
 
     private GitHubInstallation mapRow(ResultSet rs) throws SQLException {
