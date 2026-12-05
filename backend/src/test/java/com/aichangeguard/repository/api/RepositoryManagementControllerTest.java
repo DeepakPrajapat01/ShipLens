@@ -3,6 +3,8 @@ package com.aichangeguard.repository.api;
 import com.aichangeguard.repository.model.RegisterRepositoryRequest;
 import com.aichangeguard.repository.model.RepositorySettingsDto;
 import com.aichangeguard.repository.store.ManagedRepositoryStore;
+import com.aichangeguard.security.model.UserRole;
+import com.aichangeguard.security.service.JwtTokenService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -41,12 +43,18 @@ class RepositoryManagementControllerTest {
     @Autowired
     private ManagedRepositoryStore repositoryStore;
 
+    @Autowired
+    private JwtTokenService jwtTokenService;
+
+    private String authHeader;
+
     @TempDir
     Path tempDir;
 
     @BeforeEach
     void setUp() {
         repositoryStore.clear();
+        authHeader = "Bearer " + jwtTokenService.createAccessToken("usr-mgmt-test", "mgmt@example.com", UserRole.ROLE_USER);
     }
 
     @Test
@@ -64,6 +72,7 @@ class RepositoryManagementControllerTest {
         );
 
         String responseBody = mockMvc.perform(post("/api/v1/repositories")
+                        .header("Authorization", authHeader)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(regRequest)))
                 .andExpect(status().isCreated())
@@ -76,24 +85,24 @@ class RepositoryManagementControllerTest {
         String repoId = objectMapper.readTree(responseBody).get("id").asText();
 
         // 2. GET /api/v1/repositories (list)
-        mockMvc.perform(get("/api/v1/repositories").accept(MediaType.APPLICATION_JSON))
+        mockMvc.perform(get("/api/v1/repositories").header("Authorization", authHeader).accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(1))
                 .andExpect(jsonPath("$[0].id").value(repoId));
 
         // 3. GET /api/v1/repositories/{id} (get details)
-        mockMvc.perform(get("/api/v1/repositories/" + repoId).accept(MediaType.APPLICATION_JSON))
+        mockMvc.perform(get("/api/v1/repositories/" + repoId).header("Authorization", authHeader).accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(repoId))
                 .andExpect(jsonPath("$.name").value("My Service"));
 
         // 4. GET /api/v1/repositories/{id}/branches
-        mockMvc.perform(get("/api/v1/repositories/" + repoId + "/branches").accept(MediaType.APPLICATION_JSON))
+        mockMvc.perform(get("/api/v1/repositories/" + repoId + "/branches").header("Authorization", authHeader).accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0]").value("main"));
 
         // 5. GET /api/v1/repositories/{id}/settings
-        mockMvc.perform(get("/api/v1/repositories/" + repoId + "/settings").accept(MediaType.APPLICATION_JSON))
+        mockMvc.perform(get("/api/v1/repositories/" + repoId + "/settings").header("Authorization", authHeader).accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.defaultBranch").value("main"))
                 .andExpect(jsonPath("$.autoAnalyzePrs").value(true));
@@ -104,6 +113,7 @@ class RepositoryManagementControllerTest {
         );
 
         mockMvc.perform(put("/api/v1/repositories/" + repoId + "/settings")
+                        .header("Authorization", authHeader)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(updatedSettings)))
                 .andExpect(status().isOk())
@@ -112,11 +122,11 @@ class RepositoryManagementControllerTest {
                 .andExpect(jsonPath("$.riskModerateThreshold").value(75));
 
         // 7. DELETE /api/v1/repositories/{id}
-        mockMvc.perform(delete("/api/v1/repositories/" + repoId))
+        mockMvc.perform(delete("/api/v1/repositories/" + repoId).header("Authorization", authHeader))
                 .andExpect(status().isNoContent());
 
         // 8. Confirm deletion
-        mockMvc.perform(get("/api/v1/repositories/" + repoId))
+        mockMvc.perform(get("/api/v1/repositories/" + repoId).header("Authorization", authHeader))
                 .andExpect(status().isNotFound());
     }
 }

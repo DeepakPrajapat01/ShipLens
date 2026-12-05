@@ -331,17 +331,17 @@ class AuthControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(repoId));
 
-        // User B attempting to access User A's repository receives 403 Forbidden
+        // User B attempting to access User A's repository receives 404 Not Found (non-disclosure)
         mockMvc.perform(get("/api/v1/repositories/" + repoId)
                         .header("Authorization", "Bearer " + tokenB))
-                .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.code").value("FORBIDDEN"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("RESOURCE_NOT_FOUND"));
 
-        // User B attempting to delete User A's repository receives 403 Forbidden
+        // User B attempting to delete User A's repository receives 404 Not Found (non-disclosure)
         mockMvc.perform(delete("/api/v1/repositories/" + repoId)
                         .header("Authorization", "Bearer " + tokenB))
-                .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.code").value("FORBIDDEN"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("RESOURCE_NOT_FOUND"));
 
         // User A can delete their own repository
         mockMvc.perform(delete("/api/v1/repositories/" + repoId)

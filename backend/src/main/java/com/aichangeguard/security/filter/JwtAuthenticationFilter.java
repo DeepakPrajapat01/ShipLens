@@ -68,7 +68,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                     writeError(response, e.getErrorCode().getHttpStatus().value(), e.getErrorCode().getCode(), e.getMessage());
                     return;
                 }
-            } else if (isStrictlyProtectedPath(path)) {
+            } else if (isProtectedApiPath(path)) {
                 writeError(response, HttpServletResponse.SC_UNAUTHORIZED, ErrorCode.UNAUTHORIZED.getCode(), "Authentication required for this resource");
                 return;
             }
@@ -88,14 +88,19 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         }
     }
 
-    private boolean isStrictlyProtectedPath(String path) {
-        return path.equals("/api/v1/auth/me")
-                || path.equals("/api/v1/auth/logout")
-                || path.startsWith("/api/v1/admin/")
-                || path.equals("/api/v1/integrations/github/status")
-                || path.equals("/api/v1/integrations/github/install-url")
-                || path.equals("/api/v1/integrations/github/verify")
-                || path.startsWith("/api/v1/integrations/github/installations/");
+    private boolean isProtectedApiPath(String path) {
+        if (!path.startsWith("/api/v1/")) {
+            return false;
+        }
+        return !isPublicPath(path);
+    }
+
+    private boolean isPublicPath(String path) {
+        return path.equals("/api/v1/health")
+                || path.equals("/api/v1/auth/register")
+                || path.equals("/api/v1/auth/login")
+                || path.equals("/api/v1/auth/refresh")
+                || path.equals("/api/v1/integrations/github/webhook");
     }
 
     private void writeError(HttpServletResponse response, int status, String code, String message) throws IOException {

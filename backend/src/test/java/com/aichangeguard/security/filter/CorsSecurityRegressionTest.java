@@ -180,11 +180,11 @@ class CorsSecurityRegressionTest {
     }
 
     @Test
-    @DisplayName("F. GET /api/v1/repositories without JWT preserves current policy (200 OK) with CORS headers")
-    void getRepositoriesWithoutJwtPreservesCurrentBehavior() throws Exception {
+    @DisplayName("F. GET /api/v1/repositories without JWT returns 401 with CORS headers after Phase C")
+    void getRepositoriesWithoutJwtReturns401WithCorsHeaders() throws Exception {
         mockMvc.perform(get("/api/v1/repositories")
                         .header(HttpHeaders.ORIGIN, APPROVED_ORIGIN))
-                .andExpect(status().isOk())
+                .andExpect(status().isUnauthorized())
                 .andExpect(header().string(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, APPROVED_ORIGIN))
                 .andExpect(header().string(HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS, "true"));
     }

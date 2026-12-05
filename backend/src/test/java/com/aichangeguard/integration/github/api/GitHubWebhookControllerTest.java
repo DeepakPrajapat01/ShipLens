@@ -5,6 +5,10 @@ import com.aichangeguard.integration.github.model.GitHubInstallation;
 import com.aichangeguard.integration.github.security.GitHubWebhookSignatureVerifierTest;
 import com.aichangeguard.integration.github.service.GitHubInstallationManager;
 import com.aichangeguard.integration.github.service.WebhookDeduplicationService;
+import com.aichangeguard.security.model.User;
+import com.aichangeguard.security.model.UserRole;
+import com.aichangeguard.security.service.JwtTokenService;
+import com.aichangeguard.security.store.UserStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -44,16 +48,28 @@ class GitHubWebhookControllerTest {
     @Autowired
     private WebhookDeduplicationService deduplicationService;
 
+    @Autowired
+    private JwtTokenService jwtTokenService;
+
+    @Autowired
+    private UserStore userStore;
+
     @BeforeEach
     void setUp() {
         properties.setWebhookSecret(SECRET);
         deduplicationService.clear();
         installationManager.clear();
+        userStore.clear();
+
+        userStore.save(new User(
+                "usr-webhook-owner", "owner@acme.com", "hash", "Webhook Owner",
+                UserRole.ROLE_USER, true, Instant.now(), Instant.now()
+        ));
 
         // Register default test installation
         installationManager.registerInstallation(new GitHubInstallation(
                 9999L, "acme-corp", "Organization", "all", true,
-                Set.of(), Instant.now(), Instant.now()
+                Set.of(), Instant.now(), Instant.now(), "usr-webhook-owner"
         ));
     }
 
@@ -323,7 +339,10 @@ class GitHubWebhookControllerTest {
         // Extract jobId
         String jobId = response.replaceAll(".*\"jobId\":\"([^\"]+)\".*", "$1");
 
+        String ownerToken = "Bearer " + jwtTokenService.createAccessToken("usr-webhook-owner", "owner@acme.com", UserRole.ROLE_USER);
+
         mockMvc.perform(get("/api/v1/integrations/github/jobs/" + jobId)
+                        .header("Authorization", ownerToken)
                         .accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.jobId").value(jobId))

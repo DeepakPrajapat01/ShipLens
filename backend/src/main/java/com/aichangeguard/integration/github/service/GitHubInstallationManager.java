@@ -167,13 +167,13 @@ public class GitHubInstallationManager {
             );
         }
 
-        // Tenant ownership check: prevent taking over an installation belonging to another tenant
+        // Tenant ownership check: prevent taking over an installation belonging to another tenant (non-disclosure 404)
         if (existing.ownerId() != null && !existing.ownerId().equals(ownerId)) {
             log.warn("Security violation: user {} attempted to claim installation {} owned by {}",
                     ownerId, installationId, existing.ownerId());
             throw new ChangeGuardException(
-                    ErrorCode.FORBIDDEN,
-                    "GitHub App installation belongs to another tenant"
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "GitHub App installation not found: " + installationId
             );
         }
 
@@ -209,12 +209,12 @@ public class GitHubInstallationManager {
                         "GitHub App installation not found: " + installationId
                 ));
 
-        if (existing.ownerId() != null && !existing.ownerId().equals(ownerId)) {
+        if (existing.ownerId() == null || !existing.ownerId().equals(ownerId)) {
             log.warn("Security violation: user {} attempted to disconnect installation {} owned by {}",
                     ownerId, installationId, existing.ownerId());
             throw new ChangeGuardException(
-                    ErrorCode.FORBIDDEN,
-                    "You do not have permission to disconnect this installation"
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "GitHub App installation not found: " + installationId
             );
         }
 

@@ -41,7 +41,7 @@ public class DashboardService {
     public DashboardStatsResponse calculateStats() {
         List<ManagedRepository> repos = repositoryService.listRepositories(null);
         List<PullRequestSummaryDto> prs = pullRequestService.listPullRequests(null, null);
-        List<AnalysisRun> runs = runRepository.findAll();
+        List<AnalysisRun> runs = findRunsForCurrentUser();
 
         int activePrs = (int) prs.stream()
                 .filter(pr -> "OPEN".equalsIgnoreCase(pr.state()))
@@ -99,8 +99,8 @@ public class DashboardService {
         int boundedLimit = Math.max(1, Math.min(limit, 100));
         List<DashboardActivityItem> activities = new ArrayList<>();
 
-        // Generate activities from analysis runs
-        for (AnalysisRun run : runRepository.findAll()) {
+        // Generate activities from analysis runs scoped to current tenant
+        for (AnalysisRun run : findRunsForCurrentUser()) {
             String repoName = run.inspectionReport() != null && run.inspectionReport().projectName() != null
                     ? run.inspectionReport().projectName()
                     : run.repositoryPath();
@@ -174,6 +174,21 @@ public class DashboardService {
         return activities.stream()
                 .sorted(Comparator.comparing(DashboardActivityItem::timestamp).reversed())
                 .limit(boundedLimit)
+                .toList();
+    }
+
+    private List<AnalysisRun> findRunsForCurrentUser() {
+        var principalOpt = com.aichangeguard.security.context.SecurityContext.getPrincipal();
+        if (principalOpt.isEmpty()) {
+            return List.of();
+        }
+        var principal = principalOpt.get();
+        List<AnalysisRun> all = runRepository.findAll();
+        if (principal.isAdmin()) {
+            return all;
+        }
+        return all.stream()
+                .filter(run -> run.ownerId() != null && principal.id().equals(run.ownerId()))
                 .toList();
     }
 }

@@ -98,12 +98,14 @@ public class RepositoryManagementService {
     public List<ManagedRepository> listRepositories(String search) {
         List<ManagedRepository> all = repositoryStore.findAll();
 
-        // If an authenticated non-admin user is present, filter repositories owned by this user or unowned legacy fixtures
         var principalOpt = com.aichangeguard.security.context.SecurityContext.getPrincipal();
-        if (principalOpt.isPresent() && !principalOpt.get().isAdmin()) {
+        if (principalOpt.isEmpty()) {
+            return List.of();
+        }
+        if (!principalOpt.get().isAdmin()) {
             String currentUserId = principalOpt.get().id();
             all = all.stream()
-                    .filter(r -> r.ownerId() == null || r.ownerId().equals(currentUserId))
+                    .filter(r -> r.ownerId() != null && r.ownerId().equals(currentUserId))
                     .toList();
         }
 
@@ -144,14 +146,61 @@ public class RepositoryManagementService {
     }
 
     private void checkOwnership(ManagedRepository repo) {
-        if (repo.ownerId() != null) {
-            var principalOpt = com.aichangeguard.security.context.SecurityContext.getPrincipal();
-            if (principalOpt.isEmpty() || (!principalOpt.get().id().equals(repo.ownerId()) && !principalOpt.get().isAdmin())) {
-                throw new ChangeGuardException(
-                        ErrorCode.FORBIDDEN,
-                        "Access denied: you do not have permission to access or modify this repository"
-                );
+        var principalOpt = com.aichangeguard.security.context.SecurityContext.getPrincipal();
+        if (principalOpt.isEmpty()) {
+            throw new ChangeGuardException(
+                    ErrorCode.UNAUTHORIZED,
+                    "Authentication required for this resource"
+            );
+        }
+        var principal = principalOpt.get();
+        if (!principal.isAdmin() && (repo.ownerId() == null || !principal.id().equals(repo.ownerId()))) {
+            throw new ChangeGuardException(
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "Repository not found: " + repo.id()
+            );
+        }
+    }
+
+    /**
+     * Verifies that a validated filesystem path does not belong to a repository registered by another tenant.
+     */
+    public void verifyPathAccessForCurrentUser(Path validatedRealPath) {
+        if (validatedRealPath == null) {
+            return;
+        }
+        var principalOpt = com.aichangeguard.security.context.SecurityContext.getPrincipal();
+        if (principalOpt.isEmpty()) {
+            throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "Authentication required for this resource");
+        }
+        var principal = principalOpt.get();
+        if (principal.isAdmin()) {
+            return;
+        }
+
+        Path normalizedTarget = validatedRealPath.toAbsolutePath().normalize();
+        for (ManagedRepository repo : repositoryStore.findAll()) {
+            if (repo.repositoryPath() == null || repo.repositoryPath().isBlank()) {
+                continue;
             }
+            Path repoPath = canonicalOrNormalized(repo.repositoryPath());
+            if (normalizedTarget.startsWith(repoPath) || repoPath.startsWith(normalizedTarget)) {
+                if (repo.ownerId() == null || !principal.id().equals(repo.ownerId())) {
+                    throw new ChangeGuardException(
+                            ErrorCode.RESOURCE_NOT_FOUND,
+                            "Repository path not found"
+                    );
+                }
+            }
+        }
+    }
+
+    private Path canonicalOrNormalized(String rawPath) {
+        try {
+            Path p = Path.of(rawPath);
+            return java.nio.file.Files.exists(p) ? p.toRealPath() : p.toAbsolutePath().normalize();
+        } catch (Exception e) {
+            return Path.of(rawPath).toAbsolutePath().normalize();
         }
     }
 

@@ -80,12 +80,7 @@ public class AnalysisController {
      */
     @GetMapping("/{runId}")
     public ResponseEntity<AnalysisRun> getRun(@PathVariable String runId) {
-        return runRepository.findById(runId)
-                .map(ResponseEntity::ok)
-                .orElseThrow(() -> new ChangeGuardException(
-                        ErrorCode.RESOURCE_NOT_FOUND,
-                        "Analysis run not found: " + runId
-                ));
+        return ResponseEntity.ok(orchestrationEngine.getRunForCurrentUser(runId));
     }
 
     /**
@@ -101,11 +96,7 @@ public class AnalysisController {
      */
     @GetMapping("/{runId}/report")
     public ResponseEntity<UnifiedAnalysisReport> getReport(@PathVariable String runId) {
-        AnalysisRun run = runRepository.findById(runId)
-                .orElseThrow(() -> new ChangeGuardException(
-                        ErrorCode.RESOURCE_NOT_FOUND,
-                        "Analysis run not found: " + runId
-                ));
+        AnalysisRun run = orchestrationEngine.getRunForCurrentUser(runId);
 
         return ResponseEntity.ok(UnifiedAnalysisReport.from(run));
     }
@@ -121,11 +112,7 @@ public class AnalysisController {
             @RequestParam(required = false) EvidenceConfidence confidence,
             @RequestParam(required = false) String search
     ) {
-        AnalysisRun run = runRepository.findById(runId)
-                .orElseThrow(() -> new ChangeGuardException(
-                        ErrorCode.RESOURCE_NOT_FOUND,
-                        "Analysis run not found: " + runId
-                ));
+        AnalysisRun run = orchestrationEngine.getRunForCurrentUser(runId);
 
         List<NormalizedRiskFinding> allFindings = (run.riskReport() != null && run.riskReport().findings() != null)
                 ? run.riskReport().findings()
@@ -179,11 +166,7 @@ public class AnalysisController {
      */
     @GetMapping("/{runId}/tests")
     public ResponseEntity<TestIntelligenceDto> getTests(@PathVariable String runId) {
-        AnalysisRun run = runRepository.findById(runId)
-                .orElseThrow(() -> new ChangeGuardException(
-                        ErrorCode.RESOURCE_NOT_FOUND,
-                        "Analysis run not found: " + runId
-                ));
+        AnalysisRun run = orchestrationEngine.getRunForCurrentUser(runId);
 
         TestSelectionSummaryDto summary;
         List<SelectedTestDto> selectedDtos = new ArrayList<>();
@@ -256,9 +239,7 @@ public class AnalysisController {
     public ResponseEntity<List<AnalysisRunSummary>> listRuns(
             @RequestParam(required = false) String repositoryPath
     ) {
-        List<AnalysisRun> runs = (repositoryPath != null && !repositoryPath.isBlank())
-                ? runRepository.findByRepository(repositoryPath)
-                : runRepository.findAll();
+        List<AnalysisRun> runs = orchestrationEngine.listRunsForCurrentUser(repositoryPath);
 
         List<AnalysisRunSummary> summaries = runs.stream()
                 .map(AnalysisRunSummary::from)

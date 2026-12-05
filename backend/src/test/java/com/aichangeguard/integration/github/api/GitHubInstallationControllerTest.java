@@ -267,7 +267,7 @@ class GitHubInstallationControllerTest {
     }
 
     @Test
-    @DisplayName("POST /verify rejects claiming an installation belonging to another tenant with 403")
+    @DisplayName("POST /verify rejects claiming an installation belonging to another tenant with 404 (non-disclosure)")
     void testVerifyInstallationAnotherTenantForbidden() throws Exception {
         // Bob owns installation 77777L
         GitHubInstallation bobInst = new GitHubInstallation(
@@ -283,8 +283,8 @@ class GitHubInstallationControllerTest {
                         .header("Authorization", aliceToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(hijackReq)))
-                .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.code").value("FORBIDDEN"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("RESOURCE_NOT_FOUND"));
 
         // Verify Bob's ownership was not disturbed
         Optional<GitHubInstallation> inst = installationManager.getInstallation(77777L);
@@ -317,7 +317,7 @@ class GitHubInstallationControllerTest {
     }
 
     @Test
-    @DisplayName("DELETE /installations/{id} rejects disconnecting another tenant's installation with 403")
+    @DisplayName("DELETE /installations/{id} rejects disconnecting another tenant's installation with 404 (non-disclosure)")
     void testDisconnectAnotherTenantForbidden() throws Exception {
         // Bob owns installation 44444L
         GitHubInstallation bobInst = new GitHubInstallation(
@@ -329,8 +329,8 @@ class GitHubInstallationControllerTest {
         // Alice attempts to disconnect Bob's installation
         mockMvc.perform(delete("/api/v1/integrations/github/installations/44444")
                         .header("Authorization", aliceToken))
-                .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.code").value("FORBIDDEN"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("RESOURCE_NOT_FOUND"));
 
         // Bob still owns it
         Optional<GitHubInstallation> inst = installationManager.getInstallation(44444L);

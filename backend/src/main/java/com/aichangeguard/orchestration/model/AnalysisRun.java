@@ -9,6 +9,7 @@ import com.aichangeguard.repository.diff.model.DiffAnalysisResult;
 import com.aichangeguard.repository.model.RepositoryInspectionReport;
 import com.aichangeguard.risk.model.RiskReport;
 import com.aichangeguard.testing.model.TestSelectionReport;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.time.Instant;
@@ -40,9 +41,14 @@ public record AnalysisRun(
         DatabaseImpactReport dbReport,
         TestSelectionReport testSelectionReport,
         TestExecutionResult testExecutionResult,
-        RiskReport riskReport
+        RiskReport riskReport,
+        @JsonIgnore String ownerId
 ) {
     public static AnalysisRun pending(String runId, AnalysisRequest request) {
+        return pending(runId, request, null);
+    }
+
+    public static AnalysisRun pending(String runId, AnalysisRequest request, String ownerId) {
         Instant now = Instant.now();
         return new AnalysisRun(
                 runId,
@@ -57,7 +63,8 @@ public record AnalysisRun(
                 null,
                 null,
                 Collections.emptyList(),
-                null, null, null, null, null, null, null, null, null
+                null, null, null, null, null, null, null, null, null,
+                ownerId
         );
     }
 
@@ -68,7 +75,8 @@ public record AnalysisRun(
                 createdAt, startedAt != null ? startedAt : Instant.now(),
                 null, errorMessage, warnings,
                 inspectionReport, diffResult, sourceReport, graphReport,
-                apiReport, dbReport, testSelectionReport, testExecutionResult, riskReport
+                apiReport, dbReport, testSelectionReport, testExecutionResult, riskReport,
+                ownerId
         );
     }
 
@@ -80,7 +88,8 @@ public record AnalysisRun(
                 createdAt, startedAt != null ? startedAt : now,
                 now, error, warnings,
                 inspectionReport, diffResult, sourceReport, graphReport,
-                apiReport, dbReport, testSelectionReport, testExecutionResult, riskReport
+                apiReport, dbReport, testSelectionReport, testExecutionResult, riskReport,
+                ownerId
         );
     }
 
@@ -92,7 +101,8 @@ public record AnalysisRun(
                 createdAt, startedAt,
                 now, "Analysis run was cancelled by user request", warnings,
                 inspectionReport, diffResult, sourceReport, graphReport,
-                apiReport, dbReport, testSelectionReport, testExecutionResult, riskReport
+                apiReport, dbReport, testSelectionReport, testExecutionResult, riskReport,
+                ownerId
         );
     }
 
@@ -115,7 +125,8 @@ public record AnalysisRun(
                 createdAt, startedAt != null ? startedAt : now,
                 now, null, updatedWarnings != null ? updatedWarnings : Collections.emptyList(),
                 inspectionReport, diffResult, sourceReport, graphReport,
-                apiReport, dbReport, testSelectionReport, testExecutionResult, riskReport
+                apiReport, dbReport, testSelectionReport, testExecutionResult, riskReport,
+                ownerId
         );
     }
 }

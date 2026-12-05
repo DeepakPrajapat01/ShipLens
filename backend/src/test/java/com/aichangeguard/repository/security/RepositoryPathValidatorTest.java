@@ -108,4 +108,24 @@ class RepositoryPathValidatorTest {
                 .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("outside the permitted directories");
     }
+
+    @Test
+    @DisplayName("Prevents symlink escape outside allowed base directory")
+    void preventsSymlinkEscape() throws IOException {
+        Path allowedBase = Files.createDirectory(tempDir.resolve("symlink-allowed-base"));
+        Path outsideDir = Files.createDirectory(tempDir.resolve("symlink-outside-secret"));
+        Path linkPath = allowedBase.resolve("escape-link");
+
+        try {
+            Files.createSymbolicLink(linkPath, outsideDir);
+        } catch (UnsupportedOperationException | IOException | SecurityException e) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "OS/user does not permit creating symlinks: " + e.getMessage());
+        }
+
+        properties.setAllowedBaseDirectories(List.of(allowedBase.toString()));
+
+        assertThatThrownBy(() -> validator.validate(linkPath.toString()))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("outside the permitted directories");
+    }
 }

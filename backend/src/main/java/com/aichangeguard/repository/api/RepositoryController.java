@@ -8,6 +8,7 @@ import com.aichangeguard.repository.model.RegisterRepositoryRequest;
 import com.aichangeguard.repository.model.RepositoryInspectionReport;
 import com.aichangeguard.repository.model.RepositoryRegistrationRequest;
 import com.aichangeguard.repository.model.RepositorySettingsDto;
+import com.aichangeguard.repository.security.RepositoryPathValidator;
 import com.aichangeguard.repository.service.RepositoryInspectionService;
 import com.aichangeguard.repository.service.RepositoryManagementService;
 import jakarta.validation.Valid;
@@ -37,15 +38,18 @@ public class RepositoryController {
     private final RepositoryInspectionService inspectionService;
     private final GitDiffAnalyzer diffAnalyzer;
     private final RepositoryManagementService managementService;
+    private final RepositoryPathValidator pathValidator;
 
     public RepositoryController(
             RepositoryInspectionService inspectionService,
             GitDiffAnalyzer diffAnalyzer,
-            RepositoryManagementService managementService
+            RepositoryManagementService managementService,
+            RepositoryPathValidator pathValidator
     ) {
         this.inspectionService = inspectionService;
         this.diffAnalyzer = diffAnalyzer;
         this.managementService = managementService;
+        this.pathValidator = pathValidator;
     }
 
     /**
@@ -121,6 +125,8 @@ public class RepositoryController {
     public ResponseEntity<RepositoryInspectionReport> inspectRepository(
             @Valid @RequestBody RepositoryRegistrationRequest request
     ) {
+        java.nio.file.Path validated = pathValidator.validate(request.repositoryPath());
+        managementService.verifyPathAccessForCurrentUser(validated);
         RepositoryInspectionReport report = inspectionService.inspect(request);
         return ResponseEntity.ok(report);
     }
@@ -132,6 +138,8 @@ public class RepositoryController {
     public ResponseEntity<DiffAnalysisResult> analyzeDiff(
             @Valid @RequestBody DiffAnalysisRequest request
     ) {
+        java.nio.file.Path validated = pathValidator.validate(request.repositoryPath());
+        managementService.verifyPathAccessForCurrentUser(validated);
         DiffAnalysisResult result = diffAnalyzer.analyzeDiff(request);
         return ResponseEntity.ok(result);
     }

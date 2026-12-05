@@ -46,9 +46,23 @@ public class PullRequestService {
     }
 
     public List<PullRequestSummaryDto> listPullRequests(String repositoryId, String state) {
+        var principalOpt = com.aichangeguard.security.context.SecurityContext.getPrincipal();
+        if (principalOpt.isEmpty()) {
+            return List.of();
+        }
+
         List<PullRequestSummaryDto> list = (repositoryId != null && !repositoryId.isBlank())
                 ? pullRequestStore.findByRepositoryId(repositoryId)
                 : pullRequestStore.findAll();
+
+        if (!principalOpt.get().isAdmin()) {
+            java.util.Set<String> ownedRepoIds = repositoryService.listRepositories(null).stream()
+                    .map(ManagedRepository::id)
+                    .collect(java.util.stream.Collectors.toSet());
+            list = list.stream()
+                    .filter(pr -> pr.repositoryId() != null && ownedRepoIds.contains(pr.repositoryId()))
+                    .toList();
+        }
 
         if (state != null && !state.isBlank()) {
             list = list.stream()
@@ -66,8 +80,12 @@ public class PullRequestService {
                         "Pull request not found: " + id
                 ));
 
-        // Find associated analysis runs for this PR's repository
+        // Enforce parent repository ownership (throws 404 if not owned by caller)
+        ManagedRepository repo = repositoryService.getRepository(pr.repositoryId());
+
+        // Find associated analysis runs scoped to this repository
         List<AnalysisRunSummary> associatedRuns = runRepository.findAll().stream()
+                .filter(run -> repo.repositoryPath().equalsIgnoreCase(run.repositoryPath()))
                 .filter(run -> (run.baseRevision().equalsIgnoreCase(pr.baseSha()) && run.targetRevision().equalsIgnoreCase(pr.headSha()))
                         || (pr.latestRunId() != null && pr.latestRunId().equalsIgnoreCase(run.runId())))
                 .map(AnalysisRunSummary::from)

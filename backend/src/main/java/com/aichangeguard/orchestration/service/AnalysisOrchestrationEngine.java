@@ -33,6 +33,7 @@ import com.aichangeguard.repository.model.RepositoryRegistrationRequest;
 import com.aichangeguard.repository.model.SourceDirectoryInfo;
 import com.aichangeguard.repository.security.RepositoryPathValidator;
 import com.aichangeguard.repository.service.RepositoryInspectionService;
+import com.aichangeguard.repository.service.RepositoryManagementService;
 import com.aichangeguard.risk.model.RiskReport;
 import com.aichangeguard.risk.service.ProductionRiskAssessmentEngine;
 import com.aichangeguard.testing.model.SelectedTest;
@@ -79,6 +80,7 @@ public class AnalysisOrchestrationEngine {
     private final ProductionRiskAssessmentEngine riskAssessmentEngine;
     private final AnalysisRunRepository runRepository;
     private final DockerProperties dockerProperties;
+    private final RepositoryManagementService repositoryManagementService;
 
     private final Executor asyncExecutor = Executors.newCachedThreadPool();
 
@@ -96,7 +98,8 @@ public class AnalysisOrchestrationEngine {
             DockerTestExecutionEngine dockerExecutionEngine,
             ProductionRiskAssessmentEngine riskAssessmentEngine,
             AnalysisRunRepository runRepository,
-            DockerProperties dockerProperties
+            DockerProperties dockerProperties,
+            @org.springframework.beans.factory.annotation.Autowired(required = false) RepositoryManagementService repositoryManagementService
     ) {
         this.pathValidator = pathValidator;
         this.inspectionService = inspectionService;
@@ -112,6 +115,7 @@ public class AnalysisOrchestrationEngine {
         this.riskAssessmentEngine = riskAssessmentEngine;
         this.runRepository = runRepository;
         this.dockerProperties = dockerProperties;
+        this.repositoryManagementService = repositoryManagementService;
     }
 
     /**
@@ -119,9 +123,24 @@ public class AnalysisOrchestrationEngine {
      * and triggers execution asynchronously.
      */
     public AnalysisRun submitAnalysis(AnalysisRequest request) {
-        // 1. Idempotency: check if an active run already exists for identical inputs
+        String ownerId = com.aichangeguard.security.context.SecurityContext.getPrincipal()
+                .map(com.aichangeguard.security.context.UserPrincipal::id)
+                .orElse(null);
+
+        if (repositoryManagementService != null && ownerId != null) {
+            try {
+                Path validated = pathValidator.validate(request.repositoryPath());
+                repositoryManagementService.verifyPathAccessForCurrentUser(validated);
+            } catch (ChangeGuardException e) {
+                if (e.getErrorCode() == ErrorCode.RESOURCE_NOT_FOUND || e.getErrorCode() == ErrorCode.UNAUTHORIZED) {
+                    throw e;
+                }
+            }
+        }
+
+        // 1. Idempotency: check if an active run already exists for identical inputs and owner
         Optional<AnalysisRun> activeRun = runRepository.findActiveRun(
-                request.repositoryPath(), request.baseRevision(), request.targetRevision()
+                request.repositoryPath(), request.baseRevision(), request.targetRevision(), ownerId
         );
         if (activeRun.isPresent()) {
             log.info("Reusing existing active analysis run {} for repository '{}' ({} -> {})",
@@ -130,7 +149,7 @@ public class AnalysisOrchestrationEngine {
         }
 
         String runId = "run-" + UUID.randomUUID();
-        AnalysisRun pendingRun = AnalysisRun.pending(runId, request);
+        AnalysisRun pendingRun = AnalysisRun.pending(runId, request, ownerId);
         runRepository.save(pendingRun);
 
         // Dispatch asynchronous pipeline execution
@@ -389,14 +408,55 @@ public class AnalysisOrchestrationEngine {
     }
 
     /**
-     * Cancels an active or pending analysis run.
+     * Retrieves an analysis run owned by the currently authenticated user (or any run for ROLE_ADMIN).
+     * Returns 404 RESOURCE_NOT_FOUND if the run does not exist or belongs to another tenant.
      */
-    public AnalysisRun cancelAnalysis(String runId) {
+    public AnalysisRun getRunForCurrentUser(String runId) {
+        var principalOpt = com.aichangeguard.security.context.SecurityContext.getPrincipal();
+        if (principalOpt.isEmpty()) {
+            throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "Authentication required for this resource");
+        }
         AnalysisRun run = runRepository.findById(runId)
                 .orElseThrow(() -> new ChangeGuardException(
                         ErrorCode.RESOURCE_NOT_FOUND,
                         "Analysis run not found: " + runId
                 ));
+        var principal = principalOpt.get();
+        if (!principal.isAdmin() && (run.ownerId() == null || !principal.id().equals(run.ownerId()))) {
+            throw new ChangeGuardException(
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "Analysis run not found: " + runId
+            );
+        }
+        return run;
+    }
+
+    /**
+     * Lists analysis runs visible to the currently authenticated user.
+     */
+    public List<AnalysisRun> listRunsForCurrentUser(String repositoryPath) {
+        var principalOpt = com.aichangeguard.security.context.SecurityContext.getPrincipal();
+        if (principalOpt.isEmpty()) {
+            return List.of();
+        }
+        List<AnalysisRun> runs = (repositoryPath != null && !repositoryPath.isBlank())
+                ? runRepository.findByRepository(repositoryPath)
+                : runRepository.findAll();
+
+        var principal = principalOpt.get();
+        if (principal.isAdmin()) {
+            return runs;
+        }
+        return runs.stream()
+                .filter(run -> run.ownerId() != null && principal.id().equals(run.ownerId()))
+                .toList();
+    }
+
+    /**
+     * Cancels an active or pending analysis run owned by the caller.
+     */
+    public AnalysisRun cancelAnalysis(String runId) {
+        AnalysisRun run = getRunForCurrentUser(runId);
 
         if (run.status() == AnalysisRunStatus.COMPLETED || run.status() == AnalysisRunStatus.FAILED || run.status() == AnalysisRunStatus.CANCELLED) {
             return run;
@@ -409,14 +469,10 @@ public class AnalysisOrchestrationEngine {
     }
 
     /**
-     * Reconstructs or extracts the dependency graph representation for a run.
+     * Reconstructs or extracts the dependency graph representation for a run owned by the caller.
      */
     public com.aichangeguard.orchestration.model.DependencyGraphDto getGraphForRun(String runId, boolean changedOnly) {
-        AnalysisRun run = runRepository.findById(runId)
-                .orElseThrow(() -> new ChangeGuardException(
-                        ErrorCode.RESOURCE_NOT_FOUND,
-                        "Analysis run not found: " + runId
-                ));
+        AnalysisRun run = getRunForCurrentUser(runId);
 
         List<com.aichangeguard.orchestration.model.GraphNodeDto> nodeDtos = new ArrayList<>();
         List<com.aichangeguard.orchestration.model.GraphEdgeDto> edgeDtos = new ArrayList<>();
@@ -496,11 +552,7 @@ public class AnalysisOrchestrationEngine {
      * Returns detailed stage-by-stage progression breakdown for an analysis run.
      */
     public List<com.aichangeguard.orchestration.model.AnalysisStageDetailDto> getStagesForRun(String runId) {
-        AnalysisRun run = runRepository.findById(runId)
-                .orElseThrow(() -> new ChangeGuardException(
-                        ErrorCode.RESOURCE_NOT_FOUND,
-                        "Analysis run not found: " + runId
-                ));
+        AnalysisRun run = getRunForCurrentUser(runId);
 
         AnalysisStage[] orderedStages = {
                 AnalysisStage.INITIALIZING,

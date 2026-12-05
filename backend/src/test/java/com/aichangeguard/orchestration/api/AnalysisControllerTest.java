@@ -3,7 +3,10 @@ package com.aichangeguard.orchestration.api;
 import com.aichangeguard.orchestration.model.AnalysisRequest;
 import com.aichangeguard.orchestration.model.AnalysisRun;
 import com.aichangeguard.orchestration.repository.AnalysisRunRepository;
+import com.aichangeguard.security.model.UserRole;
+import com.aichangeguard.security.service.JwtTokenService;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -37,8 +40,20 @@ class AnalysisControllerTest {
     @Autowired
     private AnalysisRunRepository runRepository;
 
+    @Autowired
+    private JwtTokenService jwtTokenService;
+
+    private static final String OWNER_ID = "usr-analysis-test";
+    private String authHeader;
+
     @TempDir
     Path tempDir;
+
+    @BeforeEach
+    void setUp() {
+        runRepository.clear();
+        authHeader = "Bearer " + jwtTokenService.createAccessToken(OWNER_ID, "analysis@example.com", UserRole.ROLE_USER);
+    }
 
     @Test
     @DisplayName("POST /api/v1/analysis accepts valid request and returns 202 with Location")
@@ -52,6 +67,7 @@ class AnalysisControllerTest {
         );
 
         mockMvc.perform(post("/api/v1/analysis")
+                        .header("Authorization", authHeader)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isAccepted())
@@ -73,6 +89,7 @@ class AnalysisControllerTest {
         );
 
         mockMvc.perform(post("/api/v1/analysis")
+                        .header("Authorization", authHeader)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(invalidRequest)))
                 .andExpect(status().isBadRequest())
@@ -84,10 +101,10 @@ class AnalysisControllerTest {
     void getRunSuccess() throws Exception {
         String runId = "test-query-run";
         AnalysisRequest req = new AnalysisRequest("/test/path", "base", "target", false);
-        AnalysisRun run = AnalysisRun.pending(runId, req);
+        AnalysisRun run = AnalysisRun.pending(runId, req, OWNER_ID);
         runRepository.save(run);
 
-        mockMvc.perform(get("/api/v1/analysis/" + runId))
+        mockMvc.perform(get("/api/v1/analysis/" + runId).header("Authorization", authHeader))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.runId").value(runId))
                 .andExpect(jsonPath("$.status").value("PENDING"));
@@ -96,7 +113,7 @@ class AnalysisControllerTest {
     @Test
     @DisplayName("GET /api/v1/analysis/{runId} returns 404 for unknown run")
     void getRunNotFound() throws Exception {
-        mockMvc.perform(get("/api/v1/analysis/non-existent-run-id"))
+        mockMvc.perform(get("/api/v1/analysis/non-existent-run-id").header("Authorization", authHeader))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("RESOURCE_NOT_FOUND"));
     }
@@ -106,10 +123,10 @@ class AnalysisControllerTest {
     void getReportSuccess() throws Exception {
         String runId = "test-report-run";
         AnalysisRequest req = new AnalysisRequest("/test/repo", "b1", "t1", false);
-        AnalysisRun run = AnalysisRun.pending(runId, req);
+        AnalysisRun run = AnalysisRun.pending(runId, req, OWNER_ID);
         runRepository.save(run);
 
-        mockMvc.perform(get("/api/v1/analysis/" + runId + "/report"))
+        mockMvc.perform(get("/api/v1/analysis/" + runId + "/report").header("Authorization", authHeader))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.runId").value(runId))
                 .andExpect(jsonPath("$.riskLevel").value("INDETERMINATE"));
@@ -121,16 +138,16 @@ class AnalysisControllerTest {
         String repoA = "/test/repoA";
         String repoB = "/test/repoB";
 
-        runRepository.save(AnalysisRun.pending("run-a", new AnalysisRequest(repoA, "b", "t", false)));
-        runRepository.save(AnalysisRun.pending("run-b", new AnalysisRequest(repoB, "b", "t", false)));
+        runRepository.save(AnalysisRun.pending("run-a", new AnalysisRequest(repoA, "b", "t", false), OWNER_ID));
+        runRepository.save(AnalysisRun.pending("run-b", new AnalysisRequest(repoB, "b", "t", false), OWNER_ID));
 
         // Unfiltered
-        mockMvc.perform(get("/api/v1/analysis"))
+        mockMvc.perform(get("/api/v1/analysis").header("Authorization", authHeader))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$").isArray());
 
         // Filtered by repositoryPath
-        mockMvc.perform(get("/api/v1/analysis").param("repositoryPath", repoA))
+        mockMvc.perform(get("/api/v1/analysis").header("Authorization", authHeader).param("repositoryPath", repoA))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$").isArray())
                 .andExpect(jsonPath("$[0].repositoryPath").value(repoA));
@@ -140,9 +157,9 @@ class AnalysisControllerTest {
     @DisplayName("POST /api/v1/analysis/{runId}/cancel transitions run status to CANCELLED")
     void cancelRunSuccess() throws Exception {
         String runId = "run-to-cancel";
-        runRepository.save(AnalysisRun.pending(runId, new AnalysisRequest("/test/repo", "b", "t", false)));
+        runRepository.save(AnalysisRun.pending(runId, new AnalysisRequest("/test/repo", "b", "t", false), OWNER_ID));
 
-        mockMvc.perform(post("/api/v1/analysis/" + runId + "/cancel"))
+        mockMvc.perform(post("/api/v1/analysis/" + runId + "/cancel").header("Authorization", authHeader))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.runId").value(runId))
                 .andExpect(jsonPath("$.status").value("CANCELLED"));
@@ -152,9 +169,9 @@ class AnalysisControllerTest {
     @DisplayName("GET /api/v1/analysis/{runId}/stages returns stage-by-stage progression")
     void getStagesSuccess() throws Exception {
         String runId = "run-stages-test";
-        runRepository.save(AnalysisRun.pending(runId, new AnalysisRequest("/test/repo", "b", "t", false)));
+        runRepository.save(AnalysisRun.pending(runId, new AnalysisRequest("/test/repo", "b", "t", false), OWNER_ID));
 
-        mockMvc.perform(get("/api/v1/analysis/" + runId + "/stages"))
+        mockMvc.perform(get("/api/v1/analysis/" + runId + "/stages").header("Authorization", authHeader))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$").isArray())
                 .andExpect(jsonPath("$[0].stage").value("INITIALIZING"))
@@ -165,9 +182,9 @@ class AnalysisControllerTest {
     @DisplayName("GET /api/v1/analysis/{runId}/findings returns filtered findings")
     void getFindingsSuccess() throws Exception {
         String runId = "run-findings-test";
-        runRepository.save(AnalysisRun.pending(runId, new AnalysisRequest("/test/repo", "b", "t", false)));
+        runRepository.save(AnalysisRun.pending(runId, new AnalysisRequest("/test/repo", "b", "t", false), OWNER_ID));
 
-        mockMvc.perform(get("/api/v1/analysis/" + runId + "/findings"))
+        mockMvc.perform(get("/api/v1/analysis/" + runId + "/findings").header("Authorization", authHeader))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.runId").value(runId))
                 .andExpect(jsonPath("$.totalFindings").value(0))
@@ -179,9 +196,9 @@ class AnalysisControllerTest {
     @DisplayName("GET /api/v1/analysis/{runId}/graph returns dependency graph DTO")
     void getGraphSuccess() throws Exception {
         String runId = "run-graph-test";
-        runRepository.save(AnalysisRun.pending(runId, new AnalysisRequest("/test/repo", "b", "t", false)));
+        runRepository.save(AnalysisRun.pending(runId, new AnalysisRequest("/test/repo", "b", "t", false), OWNER_ID));
 
-        mockMvc.perform(get("/api/v1/analysis/" + runId + "/graph"))
+        mockMvc.perform(get("/api/v1/analysis/" + runId + "/graph").header("Authorization", authHeader))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.runId").value(runId))
                 .andExpect(jsonPath("$.nodes").isArray())
@@ -192,9 +209,9 @@ class AnalysisControllerTest {
     @DisplayName("GET /api/v1/analysis/{runId}/tests returns test intelligence DTO")
     void getTestsSuccess() throws Exception {
         String runId = "run-tests-test";
-        runRepository.save(AnalysisRun.pending(runId, new AnalysisRequest("/test/repo", "b", "t", false)));
+        runRepository.save(AnalysisRun.pending(runId, new AnalysisRequest("/test/repo", "b", "t", false), OWNER_ID));
 
-        mockMvc.perform(get("/api/v1/analysis/" + runId + "/tests"))
+        mockMvc.perform(get("/api/v1/analysis/" + runId + "/tests").header("Authorization", authHeader))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.runId").value(runId))
                 .andExpect(jsonPath("$.summary").exists())

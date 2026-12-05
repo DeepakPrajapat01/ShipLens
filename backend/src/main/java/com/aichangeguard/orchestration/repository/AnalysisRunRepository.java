@@ -52,7 +52,7 @@ public class AnalysisRunRepository {
      * Finds any active (PENDING or RUNNING) run for the exact repository and revision tuple
      * to prevent duplicate concurrent execution.
      */
-    public Optional<AnalysisRun> findActiveRun(String repositoryPath, String baseRevision, String targetRevision) {
+    public Optional<AnalysisRun> findActiveRun(String repositoryPath, String baseRevision, String targetRevision, String ownerId) {
         if (repositoryPath == null || baseRevision == null || targetRevision == null) {
             return Optional.empty();
         }
@@ -62,6 +62,7 @@ public class AnalysisRunRepository {
                 .filter(run -> repositoryPath.equalsIgnoreCase(run.repositoryPath())
                         && baseRevision.equalsIgnoreCase(run.baseRevision())
                         && targetRevision.equalsIgnoreCase(run.targetRevision()))
+                .filter(run -> java.util.Objects.equals(ownerId, run.ownerId()))
                 .findFirst();
     }
 

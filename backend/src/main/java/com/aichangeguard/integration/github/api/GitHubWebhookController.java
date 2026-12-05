@@ -4,8 +4,10 @@ import com.aichangeguard.common.error.ChangeGuardException;
 import com.aichangeguard.common.error.ErrorCode;
 import com.aichangeguard.integration.github.model.GitHubWebhookProcessingResult;
 import com.aichangeguard.integration.github.model.PullRequestAnalysisJob;
+import com.aichangeguard.integration.github.service.GitHubInstallationManager;
 import com.aichangeguard.integration.github.service.GitHubWebhookProcessor;
 import com.aichangeguard.integration.github.service.PullRequestJobService;
+import com.aichangeguard.security.context.SecurityContext;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -25,13 +27,16 @@ public class GitHubWebhookController {
 
     private final GitHubWebhookProcessor webhookProcessor;
     private final PullRequestJobService jobService;
+    private final GitHubInstallationManager installationManager;
 
     public GitHubWebhookController(
             GitHubWebhookProcessor webhookProcessor,
-            PullRequestJobService jobService
+            PullRequestJobService jobService,
+            GitHubInstallationManager installationManager
     ) {
         this.webhookProcessor = webhookProcessor;
         this.jobService = jobService;
+        this.installationManager = installationManager;
     }
 
     /**
@@ -81,12 +86,32 @@ public class GitHubWebhookController {
      */
     @GetMapping("/jobs/{jobId}")
     public ResponseEntity<PullRequestAnalysisJob> getJob(@PathVariable String jobId) {
-        return jobService.getJob(jobId)
-                .map(ResponseEntity::ok)
+        var principal = SecurityContext.getPrincipal()
+                .orElseThrow(() -> new ChangeGuardException(
+                        ErrorCode.UNAUTHORIZED,
+                        "Authentication required for this resource"
+                ));
+
+        PullRequestAnalysisJob job = jobService.getJob(jobId)
                 .orElseThrow(() -> new ChangeGuardException(
                         ErrorCode.RESOURCE_NOT_FOUND,
                         "Analysis job not found: " + jobId
                 ));
+
+        if (!principal.isAdmin()) {
+            boolean owned = job.installationId() != null
+                    && installationManager.getInstallation(job.installationId())
+                    .map(inst -> inst.ownerId() != null && inst.ownerId().equals(principal.id()))
+                    .orElse(false);
+            if (!owned) {
+                throw new ChangeGuardException(
+                        ErrorCode.RESOURCE_NOT_FOUND,
+                        "Analysis job not found: " + jobId
+                );
+            }
+        }
+
+        return ResponseEntity.ok(job);
     }
 }
 

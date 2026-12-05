@@ -2,7 +2,10 @@ package com.aichangeguard.repository.api;
 
 import com.aichangeguard.repository.diff.model.DiffAnalysisRequest;
 import com.aichangeguard.repository.model.RepositoryRegistrationRequest;
+import com.aichangeguard.security.model.UserRole;
+import com.aichangeguard.security.service.JwtTokenService;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -34,8 +37,18 @@ class RepositoryControllerTest {
     @Autowired
     private ObjectMapper objectMapper;
 
+    @Autowired
+    private JwtTokenService jwtTokenService;
+
+    private String authHeader;
+
     @TempDir
     Path tempDir;
+
+    @BeforeEach
+    void setUp() {
+        authHeader = "Bearer " + jwtTokenService.createAccessToken("usr-repo-test", "repo@example.com", UserRole.ROLE_USER);
+    }
 
     @Test
     @DisplayName("POST /api/v1/repositories/inspect succeeds for valid repository")
@@ -52,6 +65,7 @@ class RepositoryControllerTest {
         );
 
         mockMvc.perform(post("/api/v1/repositories/inspect")
+                        .header("Authorization", authHeader)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isOk())
@@ -73,6 +87,7 @@ class RepositoryControllerTest {
         );
 
         mockMvc.perform(post("/api/v1/repositories/inspect")
+                        .header("Authorization", authHeader)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isBadRequest())
@@ -105,6 +120,7 @@ class RepositoryControllerTest {
         );
 
         mockMvc.perform(post("/api/v1/repositories/diff")
+                        .header("Authorization", authHeader)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isOk())
