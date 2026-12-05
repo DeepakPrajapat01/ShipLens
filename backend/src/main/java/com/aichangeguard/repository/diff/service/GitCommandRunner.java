@@ -103,6 +103,52 @@ public class GitCommandRunner {
 
     public record CommandResult(int exitCode, String stdout, String stderr) {}
 
+    /**
+     * Clones a remote Git repository into {@code targetDir} and fetches the specified base and head commits.
+     * Never logs or exposes credentials in exception messages.
+     */
+    public void cloneAndFetchCommits(
+            String repositoryFullName,
+            Path targetDir,
+            String accessToken,
+            String baseSha,
+            String headSha
+    ) {
+        if (repositoryFullName == null || !repositoryFullName.matches("^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$")) {
+            throw new ValidationException("Invalid GitHub repository full name: " + repositoryFullName);
+        }
+        String remoteUrl = (accessToken != null && !accessToken.isBlank())
+                ? "https://x-access-token:" + accessToken + "@github.com/" + repositoryFullName + ".git"
+                : "https://github.com/" + repositoryFullName + ".git";
+
+        try {
+            CommandResult init = runGit(targetDir, List.of("init"));
+            if (init.exitCode() != 0) {
+                throw new ValidationException("Failed to initialize temporary Git workspace");
+            }
+            CommandResult addRemote = runGit(targetDir, List.of("remote", "add", "origin", remoteUrl));
+            if (addRemote.exitCode() != 0) {
+                throw new ValidationException("Failed to configure Git remote");
+            }
+            CommandResult fetch = runGit(targetDir, List.of("fetch", "--depth=1", "origin", baseSha, headSha));
+            if (fetch.exitCode() != 0) {
+                // Fallback to full fetch if shallow commit fetch is not supported by server
+                CommandResult fullFetch = runGit(targetDir, List.of("fetch", "origin"));
+                if (fullFetch.exitCode() != 0) {
+                    throw new ValidationException("Failed to fetch commits from GitHub repository " + repositoryFullName);
+                }
+            }
+            runGit(targetDir, List.of("checkout", "-f", headSha));
+        } catch (ValidationException ve) {
+            throw ve;
+        } catch (Exception e) {
+            String safeMsg = accessToken != null && !accessToken.isBlank() && e.getMessage() != null
+                    ? e.getMessage().replace(accessToken, "***")
+                    : e.getMessage();
+            throw new ValidationException("Git clone/fetch failure: " + safeMsg);
+        }
+    }
+
     private CommandResult runGit(Path workingDir, List<String> gitArgs) {
         List<String> command = new ArrayList<>();
         command.add("git");

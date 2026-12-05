@@ -1,26 +1,34 @@
 package com.aichangeguard.integration.github.service;
 
+import com.aichangeguard.integration.github.model.GitHubInstallation;
 import com.aichangeguard.integration.github.model.GitHubWebhookProcessingResult;
 import com.aichangeguard.integration.github.model.PullRequestAnalysisJob;
 import com.aichangeguard.integration.github.security.GitHubWebhookSignatureVerifier;
+import com.aichangeguard.pullrequest.service.PullRequestService;
+import com.aichangeguard.repository.model.ManagedRepository;
+import com.aichangeguard.repository.store.ManagedRepositoryStore;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 /**
  * Core processor for ingested GitHub webhook events.
  *
- * <p>Validates signatures, enforces idempotent deduplication, validates commit SHAs,
- * handles installation state transitions, and creates asynchronous PR analysis jobs.</p>
+ * <p>Validates signatures, enforces persistent idempotent deduplication, verifies installation
+ * and tenant-owned repository registration, persists pull request state, and triggers asynchronous
+ * analysis via {@link WebhookAnalysisOrchestrator}.</p>
  */
 @Service
 public class GitHubWebhookProcessor {
@@ -34,6 +42,11 @@ public class GitHubWebhookProcessor {
     private final GitHubInstallationManager installationManager;
     private final PullRequestJobService jobService;
     private final ObjectMapper objectMapper;
+    private final ManagedRepositoryStore repositoryStore;
+    private final PullRequestService pullRequestService;
+    private final WebhookAnalysisOrchestrator analysisOrchestrator;
+
+    private final Map<String, Object> prLocks = new ConcurrentHashMap<>();
 
     public GitHubWebhookProcessor(
             GitHubWebhookSignatureVerifier signatureVerifier,
@@ -42,11 +55,28 @@ public class GitHubWebhookProcessor {
             PullRequestJobService jobService,
             ObjectMapper objectMapper
     ) {
+        this(signatureVerifier, deduplicationService, installationManager, jobService, objectMapper, null, null, null);
+    }
+
+    @Autowired
+    public GitHubWebhookProcessor(
+            GitHubWebhookSignatureVerifier signatureVerifier,
+            WebhookDeduplicationService deduplicationService,
+            GitHubInstallationManager installationManager,
+            PullRequestJobService jobService,
+            ObjectMapper objectMapper,
+            @Autowired(required = false) ManagedRepositoryStore repositoryStore,
+            @Autowired(required = false) PullRequestService pullRequestService,
+            @Autowired(required = false) WebhookAnalysisOrchestrator analysisOrchestrator
+    ) {
         this.signatureVerifier = signatureVerifier;
         this.deduplicationService = deduplicationService;
         this.installationManager = installationManager;
         this.jobService = jobService;
         this.objectMapper = objectMapper;
+        this.repositoryStore = repositoryStore;
+        this.pullRequestService = pullRequestService;
+        this.analysisOrchestrator = analysisOrchestrator;
     }
 
     /**
@@ -61,8 +91,8 @@ public class GitHubWebhookProcessor {
         // 1. Mandatory signature verification FIRST before payload is trusted
         signatureVerifier.verifyOrThrow(rawPayload, signatureHeader);
 
-        // 2. Delivery ID deduplication check
-        if (!deduplicationService.recordDeliveryIfNew(deliveryId)) {
+        // 2. Delivery ID deduplication check (persisted when JdbcClient is configured)
+        if (!deduplicationService.recordDeliveryIfNew(deliveryId, eventType)) {
             log.info("Duplicate delivery ID received and ignored: {}", deliveryId);
             return GitHubWebhookProcessingResult.duplicate(deliveryId, null, "Duplicate webhook delivery ignored.");
         }
@@ -125,10 +155,18 @@ public class GitHubWebhookProcessor {
         String repoFullName = repoNode.path("full_name").asText(null);
         Long installationId = installationNode.path("id").isNumber() ? installationNode.path("id").asLong() : null;
 
+        if (prNumber <= 0 || repoId == null || repoFullName == null || repoFullName.isBlank()) {
+            return GitHubWebhookProcessingResult.invalid(
+                    deliveryId, "Missing required pull_request or repository identifiers."
+            );
+        }
+
         String baseRef = prNode.path("base").path("ref").asText("");
         String baseSha = prNode.path("base").path("sha").asText("");
         String headRef = prNode.path("head").path("ref").asText("");
         String headSha = prNode.path("head").path("sha").asText("");
+        String prTitle = prNode.path("title").asText("Pull Request #" + prNumber);
+        String authorLogin = prNode.path("user").path("login").asText(null);
 
         // Validate Commit SHAs
         if (!isValidSha(baseSha) || !isValidSha(headSha)) {
@@ -139,45 +177,122 @@ public class GitHubWebhookProcessor {
             );
         }
 
-        // Validate Repository Authorization / Accessibility
-        if (installationId != null && !installationManager.isRepositoryAccessible(installationId, repoFullName)) {
-            // Check if installation exists at all
-            if (installationManager.getInstallation(installationId).isPresent()) {
-                log.warn("Repository '{}' is not accessible under installation {}", repoFullName, installationId);
+        // 1. Resolve installation, verify active state, and verify owner binding
+        if (installationId == null) {
+            log.warn("Missing installation ID in pull_request webhook delivery {}", deliveryId);
+            return GitHubWebhookProcessingResult.inaccessible(
+                    deliveryId, "GitHub App installation ID is required."
+            );
+        }
+
+        GitHubInstallation installation = installationManager.getInstallation(installationId).orElse(null);
+        if (installation == null) {
+            log.warn("Unknown GitHub App installation {} in delivery {}", installationId, deliveryId);
+            return GitHubWebhookProcessingResult.inaccessible(
+                    deliveryId, "Unknown GitHub App installation: " + installationId
+            );
+        }
+
+        if (!installation.active() || installation.ownerId() == null || installation.ownerId().isBlank()) {
+            log.warn("Suspended or disconnected installation {} in delivery {}", installationId, deliveryId);
+            return GitHubWebhookProcessingResult.inaccessible(
+                    deliveryId, "GitHub App installation is suspended or not linked to a tenant."
+            );
+        }
+
+        if (!installationManager.isRepositoryAccessible(installationId, repoFullName)) {
+            log.warn("Repository '{}' is not accessible under installation {}", repoFullName, installationId);
+            return GitHubWebhookProcessingResult.inaccessible(
+                    deliveryId, "Repository '" + repoFullName + "' is inaccessible or unauthorized."
+            );
+        }
+
+        // 2. Verify repository is registered and owned by the installation owner (never trust webhook JSON owner)
+        ManagedRepository managedRepo = null;
+        if (repositoryStore != null) {
+            managedRepo = resolveOwnedRegisteredRepository(installation.ownerId(), repoFullName).orElse(null);
+            if (managedRepo == null) {
+                log.warn("Repository '{}' is not registered for installation owner {} (delivery {})",
+                        repoFullName, installation.ownerId(), deliveryId);
                 return GitHubWebhookProcessingResult.inaccessible(
-                        deliveryId, "Repository '" + repoFullName + "' is inaccessible or unauthorized."
+                        deliveryId, "Repository '" + repoFullName + "' is not registered for this installation owner."
                 );
             }
         }
 
-        // Idempotency: check if an active job already exists for this (repo, pr, headSha)
-        Optional<PullRequestAnalysisJob> existingJob = deduplicationService.findActiveJob(repoId, prNumber, headSha);
-        if (existingJob.isPresent()) {
-            String existingJobId = existingJob.get().jobId();
-            log.info("Reusing existing active analysis job {} for {} PR #{} [head: {}]",
-                    existingJobId, repoFullName, prNumber, headSha);
-            return GitHubWebhookProcessingResult.duplicate(
-                    deliveryId, existingJobId, "Active analysis job already exists for head SHA."
+        // 3. Serialize per-PR state transitions (deduplication, supersession, PR upsert, job creation)
+        Object prLock = prLocks.computeIfAbsent(repoId + ":" + prNumber, k -> new Object());
+        synchronized (prLock) {
+            Optional<PullRequestAnalysisJob> existingJob = deduplicationService.findActiveJob(repoId, prNumber, headSha);
+            if (existingJob.isPresent()) {
+                String existingJobId = existingJob.get().jobId();
+                log.info("Reusing existing active analysis job {} for {} PR #{} [head: {}]",
+                        existingJobId, repoFullName, prNumber, headSha);
+                return GitHubWebhookProcessingResult.duplicate(
+                        deliveryId, existingJobId, "Active analysis job already exists for head SHA."
+                );
+            }
+
+            // Supersede any active older-SHA jobs for this PR
+            if (analysisOrchestrator != null) {
+                List<PullRequestAnalysisJob> olderJobs =
+                        deduplicationService.findActiveJobsForPrDifferentSha(repoId, prNumber, headSha);
+                for (PullRequestAnalysisJob older : olderJobs) {
+                    analysisOrchestrator.supersedeJob(older, headSha);
+                }
+            }
+
+            // Persist/update PullRequest record
+            String pullRequestId = managedRepo != null
+                    ? "pr-" + managedRepo.id() + "-" + prNumber
+                    : "pr-gh-" + repoId + "-" + prNumber;
+            if (pullRequestService != null && managedRepo != null) {
+                pullRequestService.registerOrUpdatePullRequest(
+                        pullRequestId,
+                        managedRepo.id(),
+                        repoFullName,
+                        prNumber,
+                        prTitle,
+                        baseRef,
+                        baseSha,
+                        headRef,
+                        headSha,
+                        authorLogin,
+                        "OPEN"
+                );
+            }
+
+            // Create new asynchronous analysis job and trigger pipeline
+            PullRequestAnalysisJob job = jobService.createJob(
+                    deliveryId,
+                    installationId,
+                    repoId,
+                    repoFullName,
+                    prNumber,
+                    action,
+                    baseRef,
+                    baseSha,
+                    headRef,
+                    headSha
+            );
+
+            if (analysisOrchestrator != null && managedRepo != null) {
+                analysisOrchestrator.triggerAnalysisAsync(job, managedRepo, pullRequestId, installation.ownerId());
+            }
+
+            return GitHubWebhookProcessingResult.accepted(
+                    deliveryId, job.jobId(), "Pull request analysis job created successfully."
             );
         }
+    }
 
-        // Create new asynchronous analysis job
-        PullRequestAnalysisJob job = jobService.createJob(
-                deliveryId,
-                installationId,
-                repoId,
-                repoFullName,
-                prNumber,
-                action,
-                baseRef,
-                baseSha,
-                headRef,
-                headSha
-        );
-
-        return GitHubWebhookProcessingResult.accepted(
-                deliveryId, job.jobId(), "Pull request analysis job created successfully."
-        );
+    private Optional<ManagedRepository> resolveOwnedRegisteredRepository(String ownerId, String repoFullName) {
+        String githubUrl = "https://github.com/" + repoFullName;
+        return repositoryStore.findAll().stream()
+                .filter(repo -> ownerId.equals(repo.ownerId()))
+                .filter(repo -> githubUrl.equalsIgnoreCase(repo.repositoryPath())
+                        || repoFullName.equalsIgnoreCase(repo.name()))
+                .findFirst();
     }
 
     private GitHubWebhookProcessingResult processInstallationEvent(String deliveryId, JsonNode root) {

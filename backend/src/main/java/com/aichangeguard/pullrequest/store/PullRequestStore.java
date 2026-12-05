@@ -28,6 +28,7 @@ public class PullRequestStore {
     private final JdbcClient jdbcClient;
     private final boolean postgreSql;
     private final Map<String, PullRequestSummaryDto> cache = new ConcurrentHashMap<>();
+    private final Map<String, Object> prUpdateLocks = new ConcurrentHashMap<>();
 
     public PullRequestStore(JdbcClient jdbcClient, DataSource dataSource) {
         this.jdbcClient = jdbcClient;
@@ -69,30 +70,33 @@ public class PullRequestStore {
                 VALUES (:id, :repoId, :repoFullName, :prNum, :title, :baseRef, :baseSha, :headRef, :headSha, :author, :state, :latestRunId, :created, :updated)
                 """;
 
-        try {
-            jdbcClient.sql(sql)
-                    .param("id", pr.id())
-                    .param("repoId", pr.repositoryId())
-                    .param("repoFullName", pr.repositoryFullName())
-                    .param("prNum", pr.prNumber())
-                    .param("title", pr.title())
-                    .param("baseRef", pr.baseRef())
-                    .param("baseSha", pr.baseSha())
-                    .param("headRef", pr.headRef())
-                    .param("headSha", pr.headSha())
-                    .param("author", pr.authorLogin())
-                    .param("state", pr.state())
-                    .param("latestRunId", pr.latestRunId())
-                    .param("created", Timestamp.from(pr.createdAt()))
-                    .param("updated", Timestamp.from(pr.updatedAt()))
-                    .update();
-        } catch (RuntimeException e) {
-            log.error("Failed to persist pull request id={}: {}", pr.id(), e.getMessage());
-            throw e;
-        }
+        Object lock = prUpdateLocks.computeIfAbsent(pr.id(), k -> new Object());
+        synchronized (lock) {
+            try {
+                jdbcClient.sql(sql)
+                        .param("id", pr.id())
+                        .param("repoId", pr.repositoryId())
+                        .param("repoFullName", pr.repositoryFullName())
+                        .param("prNum", pr.prNumber())
+                        .param("title", pr.title())
+                        .param("baseRef", pr.baseRef())
+                        .param("baseSha", pr.baseSha())
+                        .param("headRef", pr.headRef())
+                        .param("headSha", pr.headSha())
+                        .param("author", pr.authorLogin())
+                        .param("state", pr.state())
+                        .param("latestRunId", pr.latestRunId())
+                        .param("created", Timestamp.from(pr.createdAt()))
+                        .param("updated", Timestamp.from(pr.updatedAt()))
+                        .update();
+            } catch (RuntimeException e) {
+                log.error("Failed to persist pull request id={}: {}", pr.id(), e.getMessage());
+                throw e;
+            }
 
-        cache.put(pr.id(), pr);
-        return pr;
+            cache.put(pr.id(), pr);
+            return pr;
+        }
     }
 
     public Optional<PullRequestSummaryDto> findById(String id) {
@@ -145,6 +149,30 @@ public class PullRequestStore {
 
     public void evictCache() {
         cache.clear();
+    }
+
+    /**
+     * Atomically updates the latest run metadata on a pull request only if its current head SHA
+     * still matches {@code expectedHeadSha}, preventing stale async results from overwriting newer commits.
+     */
+    public void updateLatestRunIfHeadMatches(
+            String pullRequestId,
+            String expectedHeadSha,
+            String runId,
+            RiskLevel riskLevel,
+            Integer riskScore
+    ) {
+        if (pullRequestId == null || expectedHeadSha == null) {
+            return;
+        }
+        Object lock = prUpdateLocks.computeIfAbsent(pullRequestId, k -> new Object());
+        synchronized (lock) {
+            findById(pullRequestId).ifPresent(pr -> {
+                if (expectedHeadSha.equalsIgnoreCase(pr.headSha())) {
+                    save(pr.withLatestRun(runId, riskLevel, riskScore));
+                }
+            });
+        }
     }
 
     private PullRequestSummaryDto mapRow(java.sql.ResultSet rs) throws java.sql.SQLException {

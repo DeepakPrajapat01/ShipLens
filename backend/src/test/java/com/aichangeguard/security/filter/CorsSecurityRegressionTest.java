@@ -6,8 +6,13 @@ import com.aichangeguard.integration.github.model.GitHubInstallation;
 import com.aichangeguard.integration.github.security.GitHubWebhookSignatureVerifierTest;
 import com.aichangeguard.integration.github.service.GitHubInstallationManager;
 import com.aichangeguard.integration.github.service.WebhookDeduplicationService;
+import com.aichangeguard.repository.model.ManagedRepository;
+import com.aichangeguard.repository.model.RepositorySettingsDto;
+import com.aichangeguard.repository.store.ManagedRepositoryStore;
+import com.aichangeguard.security.model.User;
 import com.aichangeguard.security.model.UserRole;
 import com.aichangeguard.security.service.JwtTokenService;
+import com.aichangeguard.security.store.UserStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -76,14 +81,33 @@ class CorsSecurityRegressionTest {
     @Autowired
     private WebhookDeduplicationService deduplicationService;
 
+    @Autowired
+    private UserStore userStore;
+
+    @Autowired
+    private ManagedRepositoryStore repositoryStore;
+
     @BeforeEach
     void setUp() {
         gitHubAppProperties.setWebhookSecret(WEBHOOK_SECRET);
         deduplicationService.clear();
         installationManager.clear();
+        repositoryStore.clear();
+        userStore.clear();
+
+        userStore.save(new User(
+                "usr-cors-wh", "cors-wh@acme.com", "hash", "CORS WH",
+                UserRole.ROLE_USER, true, Instant.now(), Instant.now()
+        ));
         installationManager.registerInstallation(new GitHubInstallation(
                 9999L, "acme-corp", "Organization", "all", true,
-                Set.of(), Instant.now(), Instant.now()
+                Set.of(), Instant.now(), Instant.now(), "usr-cors-wh"
+        ));
+        repositoryStore.save(new ManagedRepository(
+                "repo-cors-wh", "acme-corp/service", "https://github.com/acme-corp/service",
+                "main", "CORS WH Repo", "CONNECTED", Instant.now(), Instant.now(),
+                RepositorySettingsDto.defaults("repo-cors-wh", "main"),
+                null, null, null, "usr-cors-wh"
         ));
     }
 

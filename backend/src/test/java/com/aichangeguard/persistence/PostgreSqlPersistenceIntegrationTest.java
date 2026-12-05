@@ -1,6 +1,7 @@
 package com.aichangeguard.persistence;
 
 import com.aichangeguard.integration.github.model.GitHubInstallation;
+import com.aichangeguard.integration.github.service.WebhookDeduplicationService;
 import com.aichangeguard.integration.github.store.GitHubCallbackStateStore;
 import com.aichangeguard.integration.github.store.GitHubInstallationStore;
 import com.aichangeguard.pullrequest.model.PullRequestSummaryDto;
@@ -89,8 +90,12 @@ class PostgreSqlPersistenceIntegrationTest {
     @Autowired
     private GitHubCallbackStateStore callbackStateStore;
 
+    @Autowired
+    private WebhookDeduplicationService deduplicationService;
+
     @BeforeEach
     void cleanDatabase() {
+        deduplicationService.clear();
         callbackStateStore.clear();
         installationStore.clear();
         pullRequestStore.clear();
@@ -397,5 +402,17 @@ class PostgreSqlPersistenceIntegrationTest {
         // Reuse fails
         assertThatThrownBy(() -> restartedStateStore.consumeAndValidateState(rawState, "usr-cb-a"))
                 .isInstanceOf(com.aichangeguard.common.error.ChangeGuardException.class);
+    }
+
+    @Test
+    @DisplayName("L. Webhook delivery IDs persist in PostgreSQL (V5) and deduplicate across restarts")
+    void webhookDeliveryPersistsAndDeduplicatesInPostgreSql() {
+        assertThat(deduplicationService.recordDeliveryIfNew("del-pg-1", "pull_request")).isTrue();
+        assertThat(deduplicationService.recordDeliveryIfNew("del-pg-1", "pull_request")).isFalse();
+
+        // Simulate restart with fresh service instance
+        WebhookDeduplicationService restarted = new WebhookDeduplicationService(jdbcClient, dataSource);
+        assertThat(restarted.recordDeliveryIfNew("del-pg-1", "pull_request")).isFalse();
+        assertThat(restarted.recordDeliveryIfNew("del-pg-2", "pull_request")).isTrue();
     }
 }
