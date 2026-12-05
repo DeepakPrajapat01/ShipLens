@@ -260,9 +260,69 @@ class GitHubApiClientTest {
         verify(mockHttpClient, times(2)).send(requestCaptor.capture(), any());
 
         HttpRequest repoRequest = requestCaptor.getAllValues().get(1);
-        assertThat(repoRequest.uri().toString()).isEqualTo("https://api.github.test/installation/repositories");
+        assertThat(repoRequest.uri().toString())
+                .startsWith("https://api.github.test/installation/repositories");
         assertThat(repoRequest.headers().firstValue("Authorization").get())
                 .isEqualTo("Bearer ghs_repo_access_token_111"); // Must use installation token, not App JWT!
+    }
+
+    @Test
+    @DisplayName("fetchInstallationRepositoriesDetailed follows Link rel=next pagination across pages")
+    void fetchInstallationRepositoriesPaginatesAcrossPages() throws Exception {
+        Long installationId = 7777L;
+
+        HttpResponse<String> tokenResponse = mockResponse(201, """
+                { "token": "ghs_paginated_token", "expires_at": "2026-11-20T19:00:00Z" }
+                """, Map.of());
+
+        HttpResponse<String> page1 = mockResponse(200, """
+                {
+                  "repositories": [
+                    { "id": 1, "name": "repo-1", "full_name": "acme-corp/repo-1", "default_branch": "main", "private": true }
+                  ]
+                }
+                """, Map.of("Link", List.of("<https://api.github.test/installation/repositories?per_page=100&page=2>; rel=\"next\"")));
+
+        HttpResponse<String> page2 = mockResponse(200, """
+                {
+                  "repositories": [
+                    { "id": 2, "name": "repo-2", "full_name": "acme-corp/repo-2", "default_branch": "develop", "private": false }
+                  ]
+                }
+                """, Map.of());
+
+        doReturn(tokenResponse, page1, page2).when(mockHttpClient).send(any(), any());
+
+        var repos = apiClient.fetchInstallationRepositoriesDetailed(installationId);
+
+        assertThat(repos).hasSize(2);
+        assertThat(repos.get(0).fullName()).isEqualTo("acme-corp/repo-1");
+        assertThat(repos.get(1).fullName()).isEqualTo("acme-corp/repo-2");
+        assertThat(repos.get(1).defaultBranch()).isEqualTo("develop");
+    }
+
+    @Test
+    @DisplayName("fetchInstallation rejects installation belonging to a different GitHub App ID")
+    void fetchInstallationRejectsAppIdMismatch() throws Exception {
+        Long installationId = 4444L;
+        String installJson = """
+                {
+                  "id": 4444,
+                  "app_id": 999999,
+                  "account": { "login": "wrong-app-org", "type": "Organization" },
+                  "repository_selection": "all"
+                }
+                """;
+        HttpResponse<String> mockResponse = mockResponse(200, installJson, Map.of());
+        doReturn(mockResponse).when(mockHttpClient).send(any(), any());
+
+        assertThatThrownBy(() -> apiClient.fetchInstallation(installationId))
+                .isInstanceOf(ChangeGuardException.class)
+                .satisfies(ex -> {
+                    ChangeGuardException cge = (ChangeGuardException) ex;
+                    assertThat(cge.getErrorCode()).isEqualTo(ErrorCode.INVALID_REQUEST);
+                    assertThat(cge.getMessage()).contains("does not belong to the configured GitHub App");
+                });
     }
 
     @Test

@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useSearchParams, useRouter } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import {
   CheckCircle2,
   AlertCircle,
@@ -10,21 +10,24 @@ import {
   ArrowRight,
   Github,
   FolderGit2,
-  ShieldAlert,
-  Server,
   XCircle,
   LogIn,
+  Lock,
+  Globe,
 } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   verifyGitHubInstallation,
+  listGitHubInstallationRepositories,
+  selectGitHubInstallationRepositories,
   ApiClientError,
 } from "@/lib/api";
 import {
-  GitHubInstallationStatus,
   GitHubInstallationVerifyResponse,
+  GitHubRepositoryInfo,
+  ManagedRepository,
 } from "@/lib/types";
 import { useAuth } from "@/lib/auth-context";
 
@@ -34,12 +37,10 @@ type CallbackStatus =
   | "CANCELLED"
   | "INVALID_CALLBACK"
   | "SESSION_EXPIRED"
-  | "ENDPOINT_PENDING"
   | "ERROR";
 
 function GitHubCallbackContent() {
   const searchParams = useSearchParams();
-  const router = useRouter();
   const { isAuthenticated, isLoading: isAuthLoading } = useAuth();
 
   const [status, setStatus] = React.useState<CallbackStatus>("VERIFYING");
@@ -48,13 +49,54 @@ function GitHubCallbackContent() {
   const [verificationResult, setVerificationResult] =
     React.useState<GitHubInstallationVerifyResponse | null>(null);
 
+  // Repository listing & selection state
+  const [repositories, setRepositories] = React.useState<GitHubRepositoryInfo[]>([]);
+  const [isLoadingRepos, setIsLoadingRepos] = React.useState(false);
+  const [repoError, setRepoError] = React.useState<string | null>(null);
+  const [selectedRepos, setSelectedRepos] = React.useState<Set<string>>(new Set());
+  const [isRegistering, setIsRegistering] = React.useState(false);
+  const [registeredRepos, setRegisteredRepos] = React.useState<ManagedRepository[] | null>(null);
+
   const installationIdParam = searchParams.get("installation_id");
   const setupAction = searchParams.get("setup_action");
+  const stateParam = searchParams.get("state");
   const errorParam = searchParams.get("error");
   const errorDescription = searchParams.get("error_description");
 
+  const loadAccessibleRepositories = React.useCallback(async () => {
+    setIsLoadingRepos(true);
+    setRepoError(null);
+    try {
+      const repos = await listGitHubInstallationRepositories();
+      setRepositories(repos);
+      setSelectedRepos(new Set(repos.map((r) => r.fullName)));
+    } catch (err: unknown) {
+      if (err instanceof ApiClientError) {
+        if (err.status === 403) {
+          setRepoError(
+            "GitHub App permissions were revoked or access to repositories was denied. Please check your GitHub App permissions."
+          );
+        } else if (err.status === 404) {
+          setRepoError(
+            "The GitHub App installation was deleted or could not be found. Please reconnect your GitHub App."
+          );
+        } else {
+          setRepoError(err.message);
+        }
+      } else {
+        setRepoError(
+          err instanceof Error
+            ? err.message
+            : "Failed to load accessible GitHub repositories."
+        );
+      }
+    } finally {
+      setIsLoadingRepos(false);
+    }
+  }, []);
+
   const runVerification = React.useCallback(
-    async (numericId: number, action: string | null) => {
+    async (numericId: number, action: string | null, state: string) => {
       setStatus("VERIFYING");
       setErrorMessage(null);
       setErrorCode(null);
@@ -63,27 +105,21 @@ function GitHubCallbackContent() {
         const result = await verifyGitHubInstallation({
           installationId: numericId,
           setupAction: action,
+          state,
         });
         setVerificationResult(result);
         if (result.verified) {
           setStatus("SUCCESS");
+          void loadAccessibleRepositories();
         } else {
           setStatus("ERROR");
           setErrorMessage(
             result.message ||
-              "Backend reported unverified GitHub installation. Check permissions or webhook logs."
+              "Backend reported unverified GitHub installation. Check permissions or webhook configuration."
           );
         }
       } catch (err: unknown) {
         if (err instanceof ApiClientError) {
-          if (err.status === 404) {
-            // Backend endpoint is pending implementation
-            setStatus("ENDPOINT_PENDING");
-            setErrorMessage(
-              "Backend verification endpoint (POST /api/v1/integrations/github/verify) is pending implementation."
-            );
-            return;
-          }
           if (err.status === 401) {
             setStatus("SESSION_EXPIRED");
             setErrorMessage(
@@ -103,14 +139,19 @@ function GitHubCallbackContent() {
         setStatus("ERROR");
       }
     },
-    []
+    [loadAccessibleRepositories]
   );
 
   React.useEffect(() => {
     if (isAuthLoading) return;
 
-    // 1. Check if user cancelled at GitHub
-    if (errorParam === "access_denied" || errorParam === "user_cancelled") {
+    // 1. Check if user cancelled or denied authorization at GitHub
+    if (
+      errorParam === "access_denied" ||
+      errorParam === "user_cancelled" ||
+      setupAction === "cancel" ||
+      setupAction === "cancelled"
+    ) {
       setStatus("CANCELLED");
       setErrorMessage(
         errorDescription ||
@@ -128,7 +169,7 @@ function GitHubCallbackContent() {
       return;
     }
 
-    // 2. Validate installation_id parameter
+    // 2. Validate installation_id and state parameters
     if (!installationIdParam) {
       setStatus("INVALID_CALLBACK");
       setErrorMessage(
@@ -146,6 +187,14 @@ function GitHubCallbackContent() {
       return;
     }
 
+    if (!stateParam || !stateParam.trim()) {
+      setStatus("INVALID_CALLBACK");
+      setErrorMessage(
+        "Missing required 'state' security parameter in GitHub callback. Please restart onboarding from ChangeGuard."
+      );
+      return;
+    }
+
     // 3. Check authentication status
     if (!isAuthenticated) {
       setStatus("SESSION_EXPIRED");
@@ -156,19 +205,50 @@ function GitHubCallbackContent() {
     }
 
     // 4. Run backend verification
-    runVerification(numericId, setupAction);
+    void runVerification(numericId, setupAction, stateParam.trim());
   }, [
     isAuthLoading,
     isAuthenticated,
     installationIdParam,
     setupAction,
+    stateParam,
     errorParam,
     errorDescription,
     runVerification,
   ]);
 
+  const toggleRepo = (fullName: string) => {
+    setSelectedRepos((prev) => {
+      const next = new Set(prev);
+      if (next.has(fullName)) {
+        next.delete(fullName);
+      } else {
+        next.add(fullName);
+      }
+      return next;
+    });
+  };
+
+  const handleRegisterSelected = async () => {
+    if (selectedRepos.size === 0) return;
+    setIsRegistering(true);
+    setRepoError(null);
+    try {
+      const created = await selectGitHubInstallationRepositories(Array.from(selectedRepos));
+      setRegisteredRepos(created);
+    } catch (err: unknown) {
+      setRepoError(
+        err instanceof Error
+          ? err.message
+          : "Failed to register selected repositories."
+      );
+    } finally {
+      setIsRegistering(false);
+    }
+  };
+
   return (
-    <div className="max-w-xl mx-auto py-10 space-y-6">
+    <div className="max-w-2xl mx-auto py-10 space-y-6">
       {/* 1. Verifying State */}
       {status === "VERIFYING" && (
         <Card className="text-center">
@@ -178,20 +258,20 @@ function GitHubCallbackContent() {
               Verifying GitHub Installation
             </CardTitle>
             <CardDescription className="text-xs">
-              Validating installation identity and repository permissions with ChangeGuard backend...
+              Validating callback state, installation identity, and repository permissions...
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 font-mono text-xs text-muted-foreground pb-6">
             <div className="rounded border bg-muted/30 p-3 text-left space-y-1">
               <div>• Callback parameter: <span className="text-foreground">installation_id={installationIdParam}</span></div>
               {setupAction && <div>• Setup action: <span className="text-foreground">{setupAction}</span></div>}
-              <div>• Communicating with: <span className="text-foreground">POST /api/v1/integrations/github/verify</span></div>
+              <div>• State validation: <span className="text-foreground">Bound cryptographic token</span></div>
             </div>
           </CardContent>
         </Card>
       )}
 
-      {/* 2. Success State */}
+      {/* 2. Success State + Repository Selection */}
       {status === "SUCCESS" && (
         <Card className="border-emerald-500/30">
           <CardHeader className="text-center pb-4">
@@ -202,7 +282,7 @@ function GitHubCallbackContent() {
               GitHub App Connected Successfully!
             </CardTitle>
             <CardDescription className="text-xs">
-              Installation #{installationIdParam} has been verified and registered with ChangeGuard.
+              Installation #{installationIdParam} has been verified and linked to your ChangeGuard account.
             </CardDescription>
           </CardHeader>
 
@@ -224,13 +304,105 @@ function GitHubCallbackContent() {
               </div>
             )}
 
-            <div className="rounded border bg-emerald-500/5 border-emerald-500/20 p-3 text-xs space-y-1 font-mono text-muted-foreground">
-              <div className="text-emerald-600 dark:text-emerald-400 font-semibold font-sans">
-                Next Steps
+            {/* Accessible Repositories */}
+            <div className="rounded-lg border bg-muted/20 p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-sm font-semibold">
+                  <FolderGit2 className="h-4 w-4 text-primary" />
+                  <span>Accessible Repositories</span>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={loadAccessibleRepositories}
+                  disabled={isLoadingRepos}
+                  className="h-7 px-2 text-xs font-mono"
+                >
+                  <RefreshCw className={`h-3 w-3 mr-1 ${isLoadingRepos ? "animate-spin" : ""}`} />
+                  Refresh
+                </Button>
               </div>
-              <p className="font-sans text-[11px]">
-                ChangeGuard will automatically intake pull-request webhooks for all authorized repositories and execute deterministic JavaParser AST impact analysis.
-              </p>
+
+              {isLoadingRepos && (
+                <div className="py-4 text-center text-xs font-mono text-muted-foreground">
+                  Loading repositories from GitHub installation...
+                </div>
+              )}
+
+              {repoError && (
+                <div className="rounded border bg-rose-500/10 border-rose-500/20 p-3 text-xs text-rose-600 dark:text-rose-400">
+                  {repoError}
+                </div>
+              )}
+
+              {!isLoadingRepos && !repoError && repositories.length === 0 && (
+                <div className="py-3 text-xs text-muted-foreground">
+                  No repositories were returned for this installation. Update repository access in GitHub settings if needed.
+                </div>
+              )}
+
+              {!isLoadingRepos && repositories.length > 0 && (
+                <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                  {repositories.map((repo) => {
+                    const checked = selectedRepos.has(repo.fullName);
+                    return (
+                      <label
+                        key={repo.fullName}
+                        className="flex items-center justify-between rounded border bg-background px-3 py-2 text-xs cursor-pointer hover:bg-muted/40"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleRepo(repo.fullName)}
+                            className="h-4 w-4 rounded border-input"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-mono font-semibold text-foreground truncate">
+                              {repo.fullName}
+                            </div>
+                            <div className="text-[11px] text-muted-foreground truncate">
+                              {repo.name} • branch: {repo.defaultBranch || "main"}
+                            </div>
+                          </div>
+                        </div>
+                        <Badge variant="outline" className="text-[10px] font-mono shrink-0 gap-1">
+                          {repo.privateRepo ? (
+                            <>
+                              <Lock className="h-2.5 w-2.5" />
+                              Private
+                            </>
+                          ) : (
+                            <>
+                              <Globe className="h-2.5 w-2.5" />
+                              Public
+                            </>
+                          )}
+                        </Badge>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+
+              {registeredRepos && (
+                <div className="rounded border bg-emerald-500/10 border-emerald-500/20 p-2.5 text-xs text-emerald-700 dark:text-emerald-400">
+                  Registered {registeredRepos.length} {registeredRepos.length === 1 ? "repository" : "repositories"} to your ChangeGuard workspace.
+                </div>
+              )}
+
+              {!isLoadingRepos && repositories.length > 0 && (
+                <Button
+                  size="sm"
+                  onClick={handleRegisterSelected}
+                  disabled={isRegistering || selectedRepos.size === 0}
+                  className="w-full font-mono text-xs"
+                >
+                  {isRegistering
+                    ? "Registering Repositories..."
+                    : `Register Selected (${selectedRepos.size})`}
+                </Button>
+              )}
             </div>
           </CardContent>
 
@@ -354,7 +526,7 @@ function GitHubCallbackContent() {
           <CardFooter className="flex flex-col sm:flex-row gap-2 pt-2">
             <Link
               href={`/login?from=${encodeURIComponent(
-                `/onboarding/github/callback?installation_id=${installationIdParam || ""}&setup_action=${setupAction || ""}`
+                `/onboarding/github/callback?installation_id=${installationIdParam || ""}&setup_action=${setupAction || ""}&state=${stateParam || ""}`
               )}`}
               className="w-full"
             >
@@ -367,60 +539,7 @@ function GitHubCallbackContent() {
         </Card>
       )}
 
-      {/* 6. Backend Endpoint Pending State */}
-      {status === "ENDPOINT_PENDING" && (
-        <Card className="border-amber-500/30">
-          <CardHeader className="text-center pb-4">
-            <div className="flex h-12 w-12 items-center justify-center rounded-full bg-amber-500/10 text-amber-500 mx-auto mb-2">
-              <Server className="h-7 w-7" />
-            </div>
-            <CardTitle className="text-lg font-semibold text-foreground">
-              Installation Callback Captured
-            </CardTitle>
-            <CardDescription className="text-xs">
-              Installation ID #{installationIdParam} safely received from GitHub
-            </CardDescription>
-          </CardHeader>
-
-          <CardContent className="space-y-4 text-xs font-mono">
-            <div className="rounded-lg border bg-amber-500/10 border-amber-500/20 p-3 space-y-2">
-              <div className="font-semibold text-amber-700 dark:text-amber-400 font-sans">
-                Backend Verification Endpoint Pending Implementation
-              </div>
-              <p className="text-muted-foreground font-sans text-[11px] leading-relaxed">
-                The frontend successfully captured the callback with installation_id ={" "}
-                <span className="font-semibold text-foreground">{installationIdParam}</span>.
-                However, the backend endpoint <code className="text-foreground">POST /api/v1/integrations/github/verify</code> returned HTTP 404 Not Found.
-              </p>
-              <p className="text-muted-foreground font-sans text-[11px] leading-relaxed">
-                In Phase 8, the backend was configured to receive installations directly via webhook deliveries (<code className="text-foreground">POST /api/v1/integrations/github/webhook</code>). The client verification REST endpoint contract is documented for the backend phase.
-              </p>
-            </div>
-
-            <div className="rounded border bg-muted/30 p-3 text-[11px] space-y-1 text-muted-foreground">
-              <div>• Callback ID: <span className="text-foreground font-bold">#{installationIdParam}</span></div>
-              <div>• Setup action: <span className="text-foreground">{setupAction || "install"}</span></div>
-              <div>• Status: <span className="text-amber-600 dark:text-amber-400 font-bold">Captured &amp; Pending Server Endpoint</span></div>
-            </div>
-          </CardContent>
-
-          <CardFooter className="flex flex-col sm:flex-row gap-2 pt-2">
-            <Link href="/onboarding/github" className="w-full sm:w-auto flex-1">
-              <Button size="default" className="w-full gap-1.5 font-mono text-xs">
-                <span>View Onboarding Status</span>
-                <ArrowRight className="h-4 w-4" />
-              </Button>
-            </Link>
-            <Link href="/repositories" className="w-full sm:w-auto">
-              <Button variant="outline" size="default" className="w-full font-mono text-xs">
-                <span>Repositories</span>
-              </Button>
-            </Link>
-          </CardFooter>
-        </Card>
-      )}
-
-      {/* 7. General Error State */}
+      {/* 6. General Error State */}
       {status === "ERROR" && (
         <Card className="border-rose-500/30">
           <CardHeader className="text-center pb-4">
@@ -441,26 +560,14 @@ function GitHubCallbackContent() {
               <div>{errorMessage || "Unknown error occurred during installation verification."}</div>
             </div>
             <p className="text-muted-foreground font-sans text-[11px]">
-              If this error persists, check that the Spring Boot backend is reachable at localhost:8080 and that your user token is valid.
+              Restart GitHub App onboarding to issue a fresh verification state if your previous state expired or was already used.
             </p>
           </CardContent>
 
           <CardFooter className="flex flex-col sm:flex-row gap-2 pt-2">
-            {installationIdParam && (
-              <Button
-                size="default"
-                onClick={() =>
-                  runVerification(parseInt(installationIdParam, 10), setupAction)
-                }
-                className="w-full sm:w-auto flex-1 gap-1.5 font-mono text-xs"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>Retry Verification</span>
-              </Button>
-            )}
-            <Link href="/onboarding/github" className="w-full sm:w-auto">
-              <Button variant="outline" size="default" className="w-full font-mono text-xs">
-                Back to Onboarding
+            <Link href="/onboarding/github" className="w-full">
+              <Button size="default" className="w-full font-mono text-xs">
+                Restart GitHub Onboarding
               </Button>
             </Link>
           </CardFooter>
@@ -484,4 +591,3 @@ export default function GitHubCallbackPage() {
     </React.Suspense>
   );
 }
-

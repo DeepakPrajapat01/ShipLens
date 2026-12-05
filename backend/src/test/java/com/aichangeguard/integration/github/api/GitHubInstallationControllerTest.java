@@ -5,8 +5,11 @@ import com.aichangeguard.common.error.ErrorCode;
 import com.aichangeguard.integration.github.config.GitHubAppProperties;
 import com.aichangeguard.integration.github.model.GitHubInstallation;
 import com.aichangeguard.integration.github.model.GitHubInstallationVerifyRequest;
+import com.aichangeguard.integration.github.model.SelectGitHubRepositoriesRequest;
 import com.aichangeguard.integration.github.service.GitHubApiClient;
 import com.aichangeguard.integration.github.service.GitHubInstallationManager;
+import com.aichangeguard.integration.github.store.GitHubCallbackStateStore;
+import com.aichangeguard.repository.store.ManagedRepositoryStore;
 import com.aichangeguard.security.model.UserRole;
 import com.aichangeguard.security.service.JwtTokenService;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -18,12 +21,17 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+
+import static org.hamcrest.Matchers.containsString;
 
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
@@ -65,6 +73,15 @@ class GitHubInstallationControllerTest {
     @Autowired
     private com.aichangeguard.security.service.PasswordService passwordService;
 
+    @Autowired
+    private GitHubCallbackStateStore callbackStateStore;
+
+    @Autowired
+    private ManagedRepositoryStore repositoryStore;
+
+    @Autowired
+    private JdbcClient jdbcClient;
+
     @MockBean
     private GitHubApiClient apiClient;
 
@@ -73,6 +90,8 @@ class GitHubInstallationControllerTest {
 
     @BeforeEach
     void setUp() {
+        callbackStateStore.clear();
+        repositoryStore.clear();
         installationManager.clear();
         userStore.clear();
 
@@ -162,19 +181,20 @@ class GitHubInstallationControllerTest {
     /* ------------------------------------------------------------------------- */
 
     @Test
-    @DisplayName("GET /install-url generates expected public GitHub installation URL")
+    @DisplayName("GET /install-url generates expected GitHub installation URL with bound state")
     void testGetInstallUrlDefault() throws Exception {
         mockMvc.perform(get("/api/v1/integrations/github/install-url")
                         .header("Authorization", aliceToken)
                         .accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.installUrl").value("https://github.com/apps/ai-changeguard/installations/new"))
+                .andExpect(jsonPath("$.installUrl", containsString("https://github.com/apps/ai-changeguard/installations/new?state=")))
+                .andExpect(jsonPath("$.state").isString())
                 .andExpect(jsonPath("$.appName").value("ai-changeguard"))
                 .andExpect(jsonPath("$.appId").value("1049281"));
     }
 
     @Test
-    @DisplayName("GET /install-url returns configured custom install URL when present")
+    @DisplayName("GET /install-url returns configured custom install URL with bound state")
     void testGetInstallUrlCustomOverride() throws Exception {
         appProperties.setInstallUrl("https://github.com/enterprises/my-corp/apps/changeguard/installations/new");
 
@@ -182,7 +202,8 @@ class GitHubInstallationControllerTest {
                         .header("Authorization", aliceToken)
                         .accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.installUrl").value("https://github.com/enterprises/my-corp/apps/changeguard/installations/new"));
+                .andExpect(jsonPath("$.installUrl", containsString("https://github.com/enterprises/my-corp/apps/changeguard/installations/new?state=")))
+                .andExpect(jsonPath("$.state").isString());
     }
 
     /* ------------------------------------------------------------------------- */
@@ -199,7 +220,8 @@ class GitHubInstallationControllerTest {
         );
         installationManager.registerInstallation(unassigned);
 
-        GitHubInstallationVerifyRequest req = new GitHubInstallationVerifyRequest(55555L, "install");
+        String state = callbackStateStore.issueState(ALICE_ID);
+        GitHubInstallationVerifyRequest req = new GitHubInstallationVerifyRequest(55555L, "install", state);
 
         mockMvc.perform(post("/api/v1/integrations/github/verify")
                         .header("Authorization", aliceToken)
@@ -227,7 +249,8 @@ class GitHubInstallationControllerTest {
         );
         installationManager.registerInstallation(alreadyAlice);
 
-        GitHubInstallationVerifyRequest req = new GitHubInstallationVerifyRequest(66666L, "update");
+        String state = callbackStateStore.issueState(ALICE_ID);
+        GitHubInstallationVerifyRequest req = new GitHubInstallationVerifyRequest(66666L, "update", state);
 
         mockMvc.perform(post("/api/v1/integrations/github/verify")
                         .header("Authorization", aliceToken)
@@ -241,7 +264,8 @@ class GitHubInstallationControllerTest {
     @Test
     @DisplayName("POST /verify rejects invalid (non-positive or null) installation IDs with 400")
     void testVerifyInstallationInvalidId() throws Exception {
-        GitHubInstallationVerifyRequest invalidReq = new GitHubInstallationVerifyRequest(-1L, "install");
+        String state = callbackStateStore.issueState(ALICE_ID);
+        GitHubInstallationVerifyRequest invalidReq = new GitHubInstallationVerifyRequest(-1L, "install", state);
 
         mockMvc.perform(post("/api/v1/integrations/github/verify")
                         .header("Authorization", aliceToken)
@@ -256,7 +280,8 @@ class GitHubInstallationControllerTest {
     void testVerifyInstallationUnknownId() throws Exception {
         when(apiClient.fetchInstallation(eq(999999L))).thenReturn(Optional.empty());
 
-        GitHubInstallationVerifyRequest unknownReq = new GitHubInstallationVerifyRequest(999999L, "install");
+        String state = callbackStateStore.issueState(ALICE_ID);
+        GitHubInstallationVerifyRequest unknownReq = new GitHubInstallationVerifyRequest(999999L, "install", state);
 
         mockMvc.perform(post("/api/v1/integrations/github/verify")
                         .header("Authorization", aliceToken)
@@ -277,7 +302,8 @@ class GitHubInstallationControllerTest {
         installationManager.registerInstallation(bobInst);
 
         // Alice attempts to claim Bob's installation
-        GitHubInstallationVerifyRequest hijackReq = new GitHubInstallationVerifyRequest(77777L, "install");
+        String state = callbackStateStore.issueState(ALICE_ID);
+        GitHubInstallationVerifyRequest hijackReq = new GitHubInstallationVerifyRequest(77777L, "install", state);
 
         mockMvc.perform(post("/api/v1/integrations/github/verify")
                         .header("Authorization", aliceToken)
@@ -290,6 +316,103 @@ class GitHubInstallationControllerTest {
         Optional<GitHubInstallation> inst = installationManager.getInstallation(77777L);
         org.junit.jupiter.api.Assertions.assertTrue(inst.isPresent());
         org.junit.jupiter.api.Assertions.assertEquals(BOB_ID, inst.get().ownerId());
+    }
+
+    @Test
+    @DisplayName("POST /verify rejects missing, invalid, reused, expired, and cross-user callback states")
+    void testVerifyCallbackStateValidation() throws Exception {
+        GitHubInstallation unassigned = new GitHubInstallation(
+                55111L, "state-org", "Organization", "all", true,
+                Set.of("state-org/svc"), Instant.now(), Instant.now(), null
+        );
+        installationManager.registerInstallation(unassigned);
+
+        // 1. Missing state
+        mockMvc.perform(post("/api/v1/integrations/github/verify")
+                        .header("Authorization", aliceToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new GitHubInstallationVerifyRequest(55111L, "install", null))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+
+        // 2. Invalid/unknown state
+        mockMvc.perform(post("/api/v1/integrations/github/verify")
+                        .header("Authorization", aliceToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new GitHubInstallationVerifyRequest(55111L, "install", "forged-state"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+
+        // 3. Cross-user state (Alice's state used by Bob)
+        String aliceState = callbackStateStore.issueState(ALICE_ID);
+        mockMvc.perform(post("/api/v1/integrations/github/verify")
+                        .header("Authorization", bobToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new GitHubInstallationVerifyRequest(55111L, "install", aliceState))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+
+        // 4. Valid state succeeds once, then reuse fails
+        mockMvc.perform(post("/api/v1/integrations/github/verify")
+                        .header("Authorization", aliceToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new GitHubInstallationVerifyRequest(55111L, "install", aliceState))))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/integrations/github/verify")
+                        .header("Authorization", aliceToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new GitHubInstallationVerifyRequest(55111L, "install", aliceState))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+
+        // 5. Expired state
+        String expiredState = callbackStateStore.issueState(ALICE_ID);
+        jdbcClient.sql("UPDATE github_callback_states SET expires_at = :past")
+                .param("past", Timestamp.from(Instant.now().minusSeconds(60)))
+                .update();
+
+        mockMvc.perform(post("/api/v1/integrations/github/verify")
+                        .header("Authorization", aliceToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new GitHubInstallationVerifyRequest(55111L, "install", expiredState))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+    }
+
+    @Test
+    @DisplayName("GET /repositories and POST /repositories/select enforce installation ownership and register repos")
+    void testListAndSelectInstallationRepositories() throws Exception {
+        GitHubInstallation aliceInst = new GitHubInstallation(
+                55222L, "alice-org", "Organization", "selected", true,
+                Set.of("alice-org/order-service", "alice-org/billing-service"),
+                Instant.now(), Instant.now(), ALICE_ID
+        );
+        installationManager.registerInstallation(aliceInst);
+
+        mockMvc.perform(get("/api/v1/integrations/github/repositories")
+                        .header("Authorization", aliceToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(2))
+                .andExpect(jsonPath("$[0].fullName").value("alice-org/billing-service"))
+                .andExpect(jsonPath("$[1].fullName").value("alice-org/order-service"));
+
+        // Select permitted repository
+        mockMvc.perform(post("/api/v1/integrations/github/repositories/select")
+                        .header("Authorization", aliceToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new SelectGitHubRepositoriesRequest(List.of("alice-org/order-service")))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].name").value("alice-org/order-service"));
+
+        // Attempting to select a repository outside installation permissions fails with 403
+        mockMvc.perform(post("/api/v1/integrations/github/repositories/select")
+                        .header("Authorization", aliceToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new SelectGitHubRepositoriesRequest(List.of("evil-org/secret-repo")))))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("FORBIDDEN"));
     }
 
     /* ------------------------------------------------------------------------- */
@@ -357,7 +480,8 @@ class GitHubInstallationControllerTest {
         when(apiClient.fetchInstallation(eq(123999L)))
                 .thenThrow(new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "GitHub API rate limit exceeded"));
 
-        GitHubInstallationVerifyRequest req = new GitHubInstallationVerifyRequest(123999L, "install");
+        String state = callbackStateStore.issueState(ALICE_ID);
+        GitHubInstallationVerifyRequest req = new GitHubInstallationVerifyRequest(123999L, "install", state);
 
         mockMvc.perform(post("/api/v1/integrations/github/verify")
                         .header("Authorization", aliceToken)

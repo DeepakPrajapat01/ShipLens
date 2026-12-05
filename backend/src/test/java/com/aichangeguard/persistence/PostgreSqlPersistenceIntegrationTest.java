@@ -1,6 +1,7 @@
 package com.aichangeguard.persistence;
 
 import com.aichangeguard.integration.github.model.GitHubInstallation;
+import com.aichangeguard.integration.github.store.GitHubCallbackStateStore;
 import com.aichangeguard.integration.github.store.GitHubInstallationStore;
 import com.aichangeguard.pullrequest.model.PullRequestSummaryDto;
 import com.aichangeguard.pullrequest.store.PullRequestStore;
@@ -85,8 +86,12 @@ class PostgreSqlPersistenceIntegrationTest {
     @Autowired
     private GitHubInstallationStore installationStore;
 
+    @Autowired
+    private GitHubCallbackStateStore callbackStateStore;
+
     @BeforeEach
     void cleanDatabase() {
+        callbackStateStore.clear();
         installationStore.clear();
         pullRequestStore.clear();
         repositoryStore.clear();
@@ -361,5 +366,36 @@ class PostgreSqlPersistenceIntegrationTest {
                 .query(Long.class)
                 .single();
         assertThat(count).isZero();
+    }
+
+    @Test
+    @DisplayName("K. GitHub callback state persists in PostgreSQL, is single-use, and rejects cross-user/reused states")
+    void githubCallbackStatePersistsAndIsSingleUseInPostgreSql() {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+        userStore.save(new User(
+                "usr-cb-a", "cb.a@example.com", "hash", "CB A",
+                UserRole.ROLE_USER, true, now, now
+        ));
+        userStore.save(new User(
+                "usr-cb-b", "cb.b@example.com", "hash", "CB B",
+                UserRole.ROLE_USER, true, now, now
+        ));
+
+        String rawState = callbackStateStore.issueState("usr-cb-a");
+        assertThat(rawState).isNotBlank();
+
+        // Simulate restart with fresh store instance
+        GitHubCallbackStateStore restartedStateStore = new GitHubCallbackStateStore(jdbcClient);
+
+        // Cross-user consumption fails
+        assertThatThrownBy(() -> restartedStateStore.consumeAndValidateState(rawState, "usr-cb-b"))
+                .isInstanceOf(com.aichangeguard.common.error.ChangeGuardException.class);
+
+        // Valid owner consumption succeeds once
+        restartedStateStore.consumeAndValidateState(rawState, "usr-cb-a");
+
+        // Reuse fails
+        assertThatThrownBy(() -> restartedStateStore.consumeAndValidateState(rawState, "usr-cb-a"))
+                .isInstanceOf(com.aichangeguard.common.error.ChangeGuardException.class);
     }
 }

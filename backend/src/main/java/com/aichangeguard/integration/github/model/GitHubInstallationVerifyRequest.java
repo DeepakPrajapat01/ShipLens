@@ -8,6 +8,10 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record GitHubInstallationVerifyRequest(
         Long installationId,
-        String setupAction
-) {}
-
+        String setupAction,
+        String state
+) {
+    public GitHubInstallationVerifyRequest(Long installationId, String setupAction) {
+        this(installationId, setupAction, null);
+    }
+}

@@ -13,6 +13,7 @@ import {
   GitHubInstallUrlResponse,
   GitHubInstallationVerifyRequest,
   GitHubInstallationVerifyResponse,
+  GitHubRepositoryInfo,
   LoginRequest,
   ManagedRepository,
   PullRequestDetailDto,
@@ -364,26 +365,9 @@ export async function getGitHubConnectionStatus(): Promise<GitHubInstallationSta
  * Endpoint: GET /api/v1/integrations/github/install-url
  */
 export async function getGitHubInstallUrl(): Promise<GitHubInstallUrlResponse> {
-  try {
-    return await fetchApi<GitHubInstallUrlResponse>(
-      "/api/v1/integrations/github/install-url"
-    );
-  } catch (err: unknown) {
-    if (err instanceof ApiClientError && err.status === 404) {
-      const envAppUrl = process.env.NEXT_PUBLIC_GITHUB_APP_INSTALL_URL;
-      const envAppName = process.env.NEXT_PUBLIC_GITHUB_APP_NAME;
-      if (envAppUrl) {
-        return { installUrl: envAppUrl, appName: envAppName || "ai-changeguard" };
-      }
-      if (envAppName) {
-        return {
-          installUrl: `https://github.com/apps/${envAppName}/installations/new`,
-          appName: envAppName,
-        };
-      }
-    }
-    throw err;
-  }
+  return fetchApi<GitHubInstallUrlResponse>(
+    "/api/v1/integrations/github/install-url"
+  );
 }
 
 /**
@@ -413,6 +397,30 @@ export async function disconnectGitHubInstallation(
     `/api/v1/integrations/github/installations/${encodeURIComponent(installationId)}`,
     {
       method: "DELETE",
+    }
+  );
+}
+
+/**
+ * Lists repositories accessible to the authenticated user's active GitHub App installation.
+ * Endpoint: GET /api/v1/integrations/github/repositories
+ */
+export async function listGitHubInstallationRepositories(): Promise<GitHubRepositoryInfo[]> {
+  return fetchApi<GitHubRepositoryInfo[]>("/api/v1/integrations/github/repositories");
+}
+
+/**
+ * Registers selected GitHub repositories for the authenticated user.
+ * Endpoint: POST /api/v1/integrations/github/repositories/select
+ */
+export async function selectGitHubInstallationRepositories(
+  repositories: string[]
+): Promise<ManagedRepository[]> {
+  return fetchApi<ManagedRepository[]>(
+    "/api/v1/integrations/github/repositories/select",
+    {
+      method: "POST",
+      body: JSON.stringify({ repositories }),
     }
   );
 }

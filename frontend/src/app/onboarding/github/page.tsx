@@ -207,7 +207,7 @@ export default function GitHubOnboardingPage() {
             <div className="py-8 text-center space-y-3">
               <RefreshCw className="h-7 w-7 animate-spin mx-auto text-primary opacity-80" />
               <div className="font-mono text-xs text-muted-foreground">
-                Connecting to ChangeGuard backend at :8080 to query GitHub App status...
+                Connecting to ChangeGuard backend to query GitHub App status...
               </div>
             </div>
           )}

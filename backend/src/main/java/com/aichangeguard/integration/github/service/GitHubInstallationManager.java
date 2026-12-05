@@ -3,6 +3,7 @@ package com.aichangeguard.integration.github.service;
 import com.aichangeguard.common.error.ChangeGuardException;
 import com.aichangeguard.common.error.ErrorCode;
 import com.aichangeguard.integration.github.model.GitHubInstallation;
+import com.aichangeguard.integration.github.model.GitHubRepositoryInfo;
 import com.aichangeguard.integration.github.store.GitHubInstallationStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -189,6 +190,82 @@ public class GitHubInstallationManager {
         log.info("Successfully verified and associated GitHub App installation {} with tenant {}",
                 installationId, ownerId);
         return updated;
+    }
+
+    /**
+     * Lists repositories accessible to the authenticated tenant's active GitHub App installation.
+     */
+    public List<GitHubRepositoryInfo> listAccessibleRepositories(String ownerId) {
+        if (ownerId == null || ownerId.isBlank()) {
+            throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "Authenticated user required");
+        }
+
+        GitHubInstallation installation = getInstallationForOwner(ownerId)
+                .orElseThrow(() -> new ChangeGuardException(
+                        ErrorCode.RESOURCE_NOT_FOUND,
+                        "No active GitHub App installation found for your account"
+                ));
+
+        if (!installation.active()) {
+            throw new ChangeGuardException(
+                    ErrorCode.FORBIDDEN,
+                    "GitHub App installation is suspended or inactive"
+            );
+        }
+
+        if (apiClient != null) {
+            try {
+                List<GitHubRepositoryInfo> liveRepos =
+                        apiClient.fetchInstallationRepositoriesDetailed(installation.installationId());
+                if (!liveRepos.isEmpty()) {
+                    Set<String> fullNames = new HashSet<>();
+                    for (GitHubRepositoryInfo info : liveRepos) {
+                        fullNames.add(info.fullName());
+                    }
+                    GitHubInstallation refreshed = new GitHubInstallation(
+                            installation.installationId(),
+                            installation.accountLogin(),
+                            installation.accountType(),
+                            installation.repositorySelection(),
+                            installation.active(),
+                            fullNames,
+                            installation.createdAt(),
+                            Instant.now(),
+                            installation.ownerId()
+                    );
+                    registerInstallation(refreshed);
+                    return liveRepos;
+                }
+            } catch (ChangeGuardException e) {
+                if (e.getErrorCode() == ErrorCode.FORBIDDEN || e.getErrorCode() == ErrorCode.RESOURCE_NOT_FOUND) {
+                    throw e;
+                }
+                log.debug("Falling back to cached permitted repositories for installation {}: {}",
+                        installation.installationId(), e.getMessage());
+            }
+        }
+
+        if (installation.permittedRepositories() == null || installation.permittedRepositories().isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        return installation.permittedRepositories().stream()
+                .sorted()
+                .map(fullName -> {
+                    String name = fullName.contains("/")
+                            ? fullName.substring(fullName.indexOf('/') + 1)
+                            : fullName;
+                    return new GitHubRepositoryInfo(
+                            0L,
+                            name,
+                            fullName,
+                            "main",
+                            true,
+                            null,
+                            "https://github.com/" + fullName
+                    );
+                })
+                .toList();
     }
 
     /**

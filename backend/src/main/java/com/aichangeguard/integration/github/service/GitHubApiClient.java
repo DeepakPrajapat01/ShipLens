@@ -4,6 +4,7 @@ import com.aichangeguard.common.error.ChangeGuardException;
 import com.aichangeguard.common.error.ErrorCode;
 import com.aichangeguard.integration.github.config.GitHubAppProperties;
 import com.aichangeguard.integration.github.model.GitHubInstallation;
+import com.aichangeguard.integration.github.model.GitHubRepositoryInfo;
 import com.aichangeguard.integration.github.model.InstallationAccessToken;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -18,8 +19,11 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -241,12 +245,27 @@ public class GitHubApiClient {
     }
 
     /**
-     * Fetches repositories accessible to an installation using an Installation Access Token.
-     * GET /installation/repositories
+     * Fetches repositories accessible to an installation using an Installation Access Token,
+     * following GitHub REST API pagination across all pages.
      */
     public Set<String> fetchInstallationRepositories(Long installationId) {
+        List<GitHubRepositoryInfo> detailed = fetchInstallationRepositoriesDetailed(installationId);
+        Set<String> repos = new HashSet<>();
+        for (GitHubRepositoryInfo info : detailed) {
+            if (info.fullName() != null && !info.fullName().isBlank()) {
+                repos.add(info.fullName());
+            }
+        }
+        return repos;
+    }
+
+    /**
+     * Fetches detailed repository metadata accessible to an installation across all pages of
+     * {@code GET /installation/repositories}.
+     */
+    public List<GitHubRepositoryInfo> fetchInstallationRepositoriesDetailed(Long installationId) {
         if (installationId == null) {
-            return Collections.emptySet();
+            return Collections.emptyList();
         }
 
         if (isRateLimited()) {
@@ -255,51 +274,122 @@ public class GitHubApiClient {
 
         String installationToken = getInstallationAccessToken(installationId);
         if (installationToken == null || installationToken.isBlank()) {
-            return Collections.emptySet();
+            return Collections.emptyList();
         }
+
+        Map<String, GitHubRepositoryInfo> collected = new LinkedHashMap<>();
+        final int perPage = 100;
+        final int maxPages = 50;
 
         try {
-            String url = properties.getApiBaseUrl() + "/installation/repositories";
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .header("Authorization", "Bearer " + installationToken)
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2022-11-28")
-                    .header("User-Agent", "ai-changeguard")
-                    .timeout(Duration.ofMillis(properties.getReadTimeoutMs()))
-                    .GET()
-                    .build();
+            String nextUrl = properties.getApiBaseUrl() + "/installation/repositories?per_page=" + perPage + "&page=1";
+            int pageCount = 0;
 
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            while (nextUrl != null && pageCount < maxPages) {
+                pageCount++;
+                HttpRequest request = HttpRequest.newBuilder()
+                        .uri(URI.create(nextUrl))
+                        .header("Authorization", "Bearer " + installationToken)
+                        .header("Accept", "application/vnd.github+json")
+                        .header("X-GitHub-Api-Version", "2022-11-28")
+                        .header("User-Agent", "ai-changeguard")
+                        .timeout(Duration.ofMillis(properties.getReadTimeoutMs()))
+                        .GET()
+                        .build();
 
-            recordRateLimitHeaders(
-                    response.headers().firstValue("x-ratelimit-limit").orElse(null),
-                    response.headers().firstValue("x-ratelimit-remaining").orElse(null),
-                    response.headers().firstValue("x-ratelimit-reset").orElse(null)
-            );
+                HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
-            if (response.statusCode() != 200) {
-                log.warn("GitHub API error fetching repositories for installation {}: HTTP {}",
-                        installationId, response.statusCode());
-                return Collections.emptySet();
-            }
+                recordRateLimitHeaders(
+                        response.headers().firstValue("x-ratelimit-limit").orElse(null),
+                        response.headers().firstValue("x-ratelimit-remaining").orElse(null),
+                        response.headers().firstValue("x-ratelimit-reset").orElse(null)
+                );
 
-            JsonNode root = objectMapper.readTree(response.body());
-            JsonNode reposNode = root.path("repositories");
-            Set<String> repos = new HashSet<>();
-            if (reposNode.isArray()) {
-                for (JsonNode repo : reposNode) {
-                    String fullName = repo.path("full_name").asText(null);
-                    if (fullName != null && !fullName.isBlank()) {
-                        repos.add(fullName);
+                if (response.statusCode() == 401 || response.statusCode() == 403) {
+                    log.warn("GitHub installation {} permissions revoked or forbidden: HTTP {}",
+                            installationId, response.statusCode());
+                    throw new ChangeGuardException(
+                            ErrorCode.FORBIDDEN,
+                            "GitHub App installation permissions were revoked or access is forbidden."
+                    );
+                }
+
+                if (response.statusCode() == 404) {
+                    log.warn("GitHub installation {} not found while listing repositories", installationId);
+                    throw new ChangeGuardException(
+                            ErrorCode.RESOURCE_NOT_FOUND,
+                            "GitHub App installation was deleted or not found: " + installationId
+                    );
+                }
+
+                if (response.statusCode() != 200) {
+                    log.warn("GitHub API error fetching repositories for installation {}: HTTP {}",
+                            installationId, response.statusCode());
+                    throw new ChangeGuardException(
+                            ErrorCode.INTEGRATION_ERROR,
+                            "GitHub API returned error HTTP " + response.statusCode()
+                    );
+                }
+
+                JsonNode root = objectMapper.readTree(response.body());
+                JsonNode reposNode = root.path("repositories");
+                int itemsOnPage = 0;
+                if (reposNode.isArray()) {
+                    for (JsonNode repo : reposNode) {
+                        itemsOnPage++;
+                        String fullName = repo.path("full_name").asText(null);
+                        if (fullName != null && !fullName.isBlank()) {
+                            String name = repo.path("name").asText(fullName.contains("/")
+                                    ? fullName.substring(fullName.indexOf('/') + 1)
+                                    : fullName);
+                            collected.putIfAbsent(fullName, new GitHubRepositoryInfo(
+                                    repo.path("id").asLong(0L),
+                                    name,
+                                    fullName,
+                                    repo.path("default_branch").asText("main"),
+                                    repo.path("private").asBoolean(false),
+                                    repo.path("description").isTextual() ? repo.path("description").asText() : null,
+                                    repo.path("html_url").isTextual() ? repo.path("html_url").asText() : null
+                            ));
+                        }
                     }
                 }
+
+                nextUrl = parseNextLinkHeader(response.headers().firstValue("link").orElse(null));
+                if (nextUrl == null && itemsOnPage == perPage) {
+                    nextUrl = properties.getApiBaseUrl()
+                            + "/installation/repositories?per_page=" + perPage + "&page=" + (pageCount + 1);
+                }
             }
-            return repos;
+
+            return new ArrayList<>(collected.values());
+        } catch (ChangeGuardException cge) {
+            throw cge;
         } catch (Exception e) {
             log.warn("Failed to fetch repositories for installation {}: {}", installationId, e.getMessage());
-            return Collections.emptySet();
+            throw new ChangeGuardException(
+                    ErrorCode.INTEGRATION_ERROR,
+                    "Failed to fetch repositories from GitHub: " + e.getMessage()
+            );
         }
+    }
+
+    private String parseNextLinkHeader(String linkHeader) {
+        if (linkHeader == null || linkHeader.isBlank()) {
+            return null;
+        }
+        String[] parts = linkHeader.split(",");
+        for (String part : parts) {
+            String trimmed = part.trim();
+            if (trimmed.contains("rel=\"next\"") || trimmed.contains("rel='next'")) {
+                int start = trimmed.indexOf('<');
+                int end = trimmed.indexOf('>');
+                if (start >= 0 && end > start) {
+                    return trimmed.substring(start + 1, end).trim();
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -360,6 +450,15 @@ public class GitHubApiClient {
             }
 
             JsonNode root = objectMapper.readTree(response.body());
+            if (root.hasNonNull("app_id") && properties.getAppId() != null && !properties.getAppId().isBlank()) {
+                String returnedAppId = root.path("app_id").asText();
+                if (!properties.getAppId().trim().equals(returnedAppId)) {
+                    throw new ChangeGuardException(
+                            ErrorCode.INVALID_REQUEST,
+                            "Installation does not belong to the configured GitHub App"
+                    );
+                }
+            }
             String login = root.path("account").path("login").asText();
             String type = root.path("account").path("type").asText("User");
             String selection = root.path("repository_selection").asText("all");

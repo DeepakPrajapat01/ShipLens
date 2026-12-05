@@ -262,11 +262,23 @@ export interface GitHubInstallUrlResponse {
   installUrl: string;
   appId?: string | number | null;
   appName?: string | null;
+  state?: string | null;
 }
 
 export interface GitHubInstallationVerifyRequest {
   installationId: number;
   setupAction?: string | null;
+  state: string;
+}
+
+export interface GitHubRepositoryInfo {
+  id: number;
+  name: string;
+  fullName: string;
+  defaultBranch: string;
+  privateRepo: boolean;
+  description?: string | null;
+  htmlUrl?: string | null;
 }
 
 export interface GitHubInstallationVerifyResponse {
