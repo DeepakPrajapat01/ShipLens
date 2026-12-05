@@ -30,6 +30,7 @@ import {
 } from "@/lib/api";
 import { GitHubInstallationStatus } from "@/lib/types";
 import { useAuth } from "@/lib/auth-context";
+import { GitHubRepositorySelector } from "@/components/github/github-repository-selector";
 
 export default function GitHubOnboardingPage() {
   const { user } = useAuth();
@@ -45,6 +46,11 @@ export default function GitHubOnboardingPage() {
   // Disconnecting state
   const [isDisconnecting, setIsDisconnecting] = React.useState(false);
   const [confirmDisconnect, setConfirmDisconnect] = React.useState(false);
+  const [repoSummary, setRepoSummary] = React.useState<{
+    authorizedCount: number;
+    registeredCount: number;
+    unregisteredCount: number;
+  } | null>(null);
 
   const loadStatus = React.useCallback(async () => {
     setIsLoadingStatus(true);
@@ -268,64 +274,84 @@ export default function GitHubOnboardingPage() {
                 </div>
               </div>
 
-              {/* Permitted Repositories Preview */}
-              {status.permittedRepositories && status.permittedRepositories.length > 0 && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-foreground">
-                      Authorized Repositories ({status.permittedRepositories.length})
-                    </span>
-                    <span className="text-muted-foreground font-mono text-[11px]">
-                      Filtered by installation permissions
-                    </span>
+              {/* Authorized & Registered Repositories */}
+              <GitHubRepositorySelector onStatusChange={setRepoSummary} />
+
+              {/* Operational / Pending Registration Callout */}
+              {repoSummary && repoSummary.unregisteredCount > 0 ? (
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-4 rounded-lg border bg-amber-500/5 border-amber-500/30 text-xs">
+                  <div className="flex items-center gap-2.5">
+                    <AlertTriangle className="h-5 w-5 text-amber-500 shrink-0" />
+                    <div>
+                      <span className="font-semibold text-amber-600 dark:text-amber-400">
+                        GitHub Connected — Repositories Pending Registration
+                      </span>
+                      <p className="text-muted-foreground font-sans mt-0.5">
+                        {repoSummary.unregisteredCount} authorized{" "}
+                        {repoSummary.unregisteredCount === 1 ? "repository is" : "repositories are"} not yet registered in AI ChangeGuard. Select and register them above to enable dashboard tracking and PR analysis.
+                      </p>
+                    </div>
                   </div>
-                  <div className="flex flex-wrap gap-2 p-3 rounded-md border bg-muted/20">
-                    {status.permittedRepositories.map((repo) => (
-                      <Badge key={repo} variant="secondary" className="font-mono text-xs gap-1.5 py-1">
-                        <FolderGit2 className="h-3 w-3 text-primary" />
-                        <span>{repo}</span>
-                      </Badge>
-                    ))}
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Link href="/repositories">
+                      <Button variant="outline" size="sm" className="gap-1.5 font-mono text-xs">
+                        <span>Manage Repositories</span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </Button>
+                    </Link>
+
+                    {status.installationId && (
+                      <a
+                        href={`https://github.com/settings/installations/${status.installationId}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <Button variant="outline" size="sm" className="gap-1.5 font-mono text-xs">
+                          <span>GitHub Settings</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </Button>
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-4 rounded-lg border bg-emerald-500/5 border-emerald-500/20 text-xs">
+                  <div className="flex items-center gap-2.5">
+                    <CheckCircle2 className="h-5 w-5 text-emerald-500 shrink-0" />
+                    <div>
+                      <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                        GitHub App is fully operational
+                      </span>
+                      <p className="text-muted-foreground font-sans mt-0.5">
+                        ChangeGuard automatically monitors incoming pull requests and evaluates PR revisions for production risk.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Link href="/repositories">
+                      <Button size="sm" className="gap-1.5 font-mono text-xs">
+                        <span>Manage Repositories</span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </Button>
+                    </Link>
+
+                    {status.installationId && (
+                      <a
+                        href={`https://github.com/settings/installations/${status.installationId}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <Button variant="outline" size="sm" className="gap-1.5 font-mono text-xs">
+                          <span>GitHub Settings</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </Button>
+                      </a>
+                    )}
                   </div>
                 </div>
               )}
-
-              {/* Success Call to Action */}
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-4 rounded-lg border bg-emerald-500/5 border-emerald-500/20 text-xs">
-                <div className="flex items-center gap-2.5">
-                  <CheckCircle2 className="h-5 w-5 text-emerald-500 shrink-0" />
-                  <div>
-                    <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                      GitHub App is fully operational
-                    </span>
-                    <p className="text-muted-foreground font-sans mt-0.5">
-                      ChangeGuard automatically monitors incoming pull requests and evaluates PR revisions for production risk.
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <Link href="/repositories">
-                    <Button size="sm" className="gap-1.5 font-mono text-xs">
-                      <span>Manage Repositories</span>
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </Button>
-                  </Link>
-
-                  {status.installationId && (
-                    <a
-                      href={`https://github.com/settings/installations/${status.installationId}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      <Button variant="outline" size="sm" className="gap-1.5 font-mono text-xs">
-                        <span>GitHub Settings</span>
-                        <ExternalLink className="h-3 w-3" />
-                      </Button>
-                    </a>
-                  )}
-                </div>
-              </div>
 
               {/* Disconnect Control */}
               <div className="border-t pt-4 flex items-center justify-between">

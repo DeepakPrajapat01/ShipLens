@@ -37,9 +37,11 @@ import {
   listRepositories,
   registerRepository,
   deleteRepository,
+  getGitHubConnectionStatus,
   ApiClientError,
 } from "@/lib/api";
-import { ManagedRepository } from "@/lib/types";
+import { GitHubInstallationStatus, ManagedRepository } from "@/lib/types";
+import { GitHubRepositorySelector } from "@/components/github/github-repository-selector";
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                              */
@@ -277,6 +279,134 @@ function AddRepositoryDialog({ onAdded, onClose }: AddRepoDialogProps) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Import from GitHub Dialog                                            */
+/* ------------------------------------------------------------------ */
+
+interface ImportGitHubDialogProps {
+  existingRepos: ManagedRepository[];
+  onImported: (updatedRepos: ManagedRepository[]) => void;
+  onClose: () => void;
+}
+
+function ImportFromGitHubDialog({
+  existingRepos,
+  onImported,
+  onClose,
+}: ImportGitHubDialogProps) {
+  const [status, setStatus] = React.useState<GitHubInstallationStatus | null>(null);
+  const [isCheckingStatus, setIsCheckingStatus] = React.useState(true);
+  const [statusError, setStatusError] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    let active = true;
+    setIsCheckingStatus(true);
+    setStatusError(null);
+    getGitHubConnectionStatus()
+      .then((res) => {
+        if (active) setStatus(res);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setStatusError(
+            err instanceof Error
+              ? err.message
+              : "Failed to verify GitHub App connection status."
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setIsCheckingStatus(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="import-github-dialog-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-4"
+    >
+      <Card className="w-full max-w-lg border-border shadow-xl">
+        <CardHeader className="pb-3 border-b">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Github className="h-4 w-4 text-primary" />
+              <CardTitle id="import-github-dialog-title" className="text-base font-semibold">
+                Import Repositories from GitHub
+              </CardTitle>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="text-muted-foreground hover:text-foreground rounded-md p-1"
+              aria-label="Close"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <CardDescription className="text-xs">
+            Select authorized repositories from your connected GitHub App installation to monitor in AI ChangeGuard.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="pt-4 space-y-4">
+          {isCheckingStatus && (
+            <div className="py-6 text-center text-xs font-mono text-muted-foreground flex items-center justify-center gap-2">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>Checking GitHub App installation...</span>
+            </div>
+          )}
+
+          {!isCheckingStatus && statusError && (
+            <div className="rounded-md bg-rose-500/10 border border-rose-500/20 p-3 text-xs text-rose-500">
+              {statusError}
+            </div>
+          )}
+
+          {!isCheckingStatus && !statusError && !status?.connected && (
+            <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-4 space-y-3 text-xs">
+              <div className="font-semibold text-amber-600 dark:text-amber-400">
+                No Active GitHub App Installation
+              </div>
+              <p className="text-muted-foreground">
+                Connect your GitHub account or organization first to authorize repositories for automated pull-request monitoring.
+              </p>
+              <Link href="/onboarding/github">
+                <Button size="sm" className="gap-1.5 font-mono text-xs mt-1">
+                  <Github className="h-3.5 w-3.5" />
+                  <span>Connect GitHub App</span>
+                </Button>
+              </Link>
+            </div>
+          )}
+
+          {!isCheckingStatus && !statusError && status?.connected && (
+            <GitHubRepositorySelector
+              initialRegisteredRepos={existingRepos}
+              onRegistered={(updated) => onImported(updated)}
+            />
+          )}
+
+          <div className="flex justify-end pt-1">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={onClose}
+              className="font-mono text-xs"
+            >
+              Close
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* Delete Confirmation                                                  */
 /* ------------------------------------------------------------------ */
 
@@ -427,6 +557,7 @@ export default function RepositoriesPage() {
   const [search, setSearch] = React.useState("");
   const [debouncedSearch, setDebouncedSearch] = React.useState("");
   const [showAdd, setShowAdd] = React.useState(false);
+  const [showGitHubImport, setShowGitHubImport] = React.useState(false);
   const [pendingDelete, setPendingDelete] = React.useState<ManagedRepository | null>(null);
   const [isDeleting, setIsDeleting] = React.useState(false);
 
@@ -463,6 +594,10 @@ export default function RepositoriesPage() {
     setShowAdd(false);
   };
 
+  const handleGitHubImported = () => {
+    void loadRepos(debouncedSearch || undefined);
+  };
+
   const handleDelete = async () => {
     if (!pendingDelete) return;
     setIsDeleting(true);
@@ -489,6 +624,13 @@ export default function RepositoriesPage() {
         <AddRepositoryDialog
           onAdded={handleAdded}
           onClose={() => setShowAdd(false)}
+        />
+      )}
+      {showGitHubImport && (
+        <ImportFromGitHubDialog
+          existingRepos={repos}
+          onImported={handleGitHubImported}
+          onClose={() => setShowGitHubImport(false)}
         />
       )}
       {pendingDelete && (
@@ -531,6 +673,15 @@ export default function RepositoriesPage() {
                 GitHub App
               </Button>
             </Link>
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-1.5 font-mono text-xs"
+              onClick={() => setShowGitHubImport(true)}
+            >
+              <Github className="h-3.5 w-3.5" />
+              Import from GitHub
+            </Button>
             <Button
               size="sm"
               className="gap-1.5 font-mono text-xs"
@@ -647,14 +798,25 @@ export default function RepositoriesPage() {
                   Clear Search
                 </Button>
               ) : (
-                <Button
-                  size="sm"
-                  onClick={() => setShowAdd(true)}
-                  className="font-mono text-xs gap-1.5"
-                >
-                  <Plus className="h-4 w-4" />
-                  Register First Repository
-                </Button>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setShowGitHubImport(true)}
+                    className="font-mono text-xs gap-1.5"
+                  >
+                    <Github className="h-4 w-4" />
+                    Import from GitHub
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => setShowAdd(true)}
+                    className="font-mono text-xs gap-1.5"
+                  >
+                    <Plus className="h-4 w-4" />
+                    Register First Repository
+                  </Button>
+                </div>
               )}
             </CardContent>
           </Card>

@@ -2,34 +2,25 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   CheckCircle2,
   AlertCircle,
   RefreshCw,
   ArrowRight,
   Github,
-  FolderGit2,
   XCircle,
   LogIn,
-  Lock,
-  Globe,
 } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   verifyGitHubInstallation,
-  listGitHubInstallationRepositories,
-  selectGitHubInstallationRepositories,
   ApiClientError,
 } from "@/lib/api";
-import {
-  GitHubInstallationVerifyResponse,
-  GitHubRepositoryInfo,
-  ManagedRepository,
-} from "@/lib/types";
+import { GitHubInstallationVerifyResponse } from "@/lib/types";
 import { useAuth } from "@/lib/auth-context";
+import { GitHubRepositorySelector } from "@/components/github/github-repository-selector";
 
 type CallbackStatus =
   | "VERIFYING"
@@ -40,6 +31,7 @@ type CallbackStatus =
   | "ERROR";
 
 function GitHubCallbackContent() {
+  const router = useRouter();
   const searchParams = useSearchParams();
   const { isAuthenticated, isLoading: isAuthLoading } = useAuth();
 
@@ -48,52 +40,17 @@ function GitHubCallbackContent() {
   const [errorCode, setErrorCode] = React.useState<string | null>(null);
   const [verificationResult, setVerificationResult] =
     React.useState<GitHubInstallationVerifyResponse | null>(null);
-
-  // Repository listing & selection state
-  const [repositories, setRepositories] = React.useState<GitHubRepositoryInfo[]>([]);
-  const [isLoadingRepos, setIsLoadingRepos] = React.useState(false);
-  const [repoError, setRepoError] = React.useState<string | null>(null);
-  const [selectedRepos, setSelectedRepos] = React.useState<Set<string>>(new Set());
-  const [isRegistering, setIsRegistering] = React.useState(false);
-  const [registeredRepos, setRegisteredRepos] = React.useState<ManagedRepository[] | null>(null);
+  const [repoSummary, setRepoSummary] = React.useState<{
+    authorizedCount: number;
+    registeredCount: number;
+    unregisteredCount: number;
+  } | null>(null);
 
   const installationIdParam = searchParams.get("installation_id");
   const setupAction = searchParams.get("setup_action");
   const stateParam = searchParams.get("state");
   const errorParam = searchParams.get("error");
   const errorDescription = searchParams.get("error_description");
-
-  const loadAccessibleRepositories = React.useCallback(async () => {
-    setIsLoadingRepos(true);
-    setRepoError(null);
-    try {
-      const repos = await listGitHubInstallationRepositories();
-      setRepositories(repos);
-      setSelectedRepos(new Set(repos.map((r) => r.fullName)));
-    } catch (err: unknown) {
-      if (err instanceof ApiClientError) {
-        if (err.status === 403) {
-          setRepoError(
-            "GitHub App permissions were revoked or access to repositories was denied. Please check your GitHub App permissions."
-          );
-        } else if (err.status === 404) {
-          setRepoError(
-            "The GitHub App installation was deleted or could not be found. Please reconnect your GitHub App."
-          );
-        } else {
-          setRepoError(err.message);
-        }
-      } else {
-        setRepoError(
-          err instanceof Error
-            ? err.message
-            : "Failed to load accessible GitHub repositories."
-        );
-      }
-    } finally {
-      setIsLoadingRepos(false);
-    }
-  }, []);
 
   const runVerification = React.useCallback(
     async (numericId: number, action: string | null, state: string) => {
@@ -110,7 +67,6 @@ function GitHubCallbackContent() {
         setVerificationResult(result);
         if (result.verified) {
           setStatus("SUCCESS");
-          void loadAccessibleRepositories();
         } else {
           setStatus("ERROR");
           setErrorMessage(
@@ -139,7 +95,7 @@ function GitHubCallbackContent() {
         setStatus("ERROR");
       }
     },
-    [loadAccessibleRepositories]
+    []
   );
 
   React.useEffect(() => {
@@ -217,36 +173,6 @@ function GitHubCallbackContent() {
     runVerification,
   ]);
 
-  const toggleRepo = (fullName: string) => {
-    setSelectedRepos((prev) => {
-      const next = new Set(prev);
-      if (next.has(fullName)) {
-        next.delete(fullName);
-      } else {
-        next.add(fullName);
-      }
-      return next;
-    });
-  };
-
-  const handleRegisterSelected = async () => {
-    if (selectedRepos.size === 0) return;
-    setIsRegistering(true);
-    setRepoError(null);
-    try {
-      const created = await selectGitHubInstallationRepositories(Array.from(selectedRepos));
-      setRegisteredRepos(created);
-    } catch (err: unknown) {
-      setRepoError(
-        err instanceof Error
-          ? err.message
-          : "Failed to register selected repositories."
-      );
-    } finally {
-      setIsRegistering(false);
-    }
-  };
-
   return (
     <div className="max-w-2xl mx-auto py-10 space-y-6">
       {/* 1. Verifying State */}
@@ -304,112 +230,43 @@ function GitHubCallbackContent() {
               </div>
             )}
 
-            {/* Accessible Repositories */}
-            <div className="rounded-lg border bg-muted/20 p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2 text-sm font-semibold">
-                  <FolderGit2 className="h-4 w-4 text-primary" />
-                  <span>Accessible Repositories</span>
-                </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={loadAccessibleRepositories}
-                  disabled={isLoadingRepos}
-                  className="h-7 px-2 text-xs font-mono"
-                >
-                  <RefreshCw className={`h-3 w-3 mr-1 ${isLoadingRepos ? "animate-spin" : ""}`} />
-                  Refresh
-                </Button>
+            {/* Accessible & Registered Repositories */}
+            <GitHubRepositorySelector
+              onStatusChange={setRepoSummary}
+              registerButtonLabel={(n) => `Register Repositories & Continue (${n})`}
+              onAfterRegister={() => router.push("/repositories")}
+            />
+
+            {repoSummary && repoSummary.unregisteredCount > 0 && (
+              <div className="rounded border bg-amber-500/10 border-amber-500/30 p-3 text-xs text-amber-700 dark:text-amber-300">
+                GitHub App is connected, but{" "}
+                <span className="font-semibold">
+                  {repoSummary.unregisteredCount} authorized{" "}
+                  {repoSummary.unregisteredCount === 1 ? "repository is" : "repositories are"} not yet monitored
+                </span>
+                . Register them above before continuing, or import them later from Repositories.
               </div>
+            )}
 
-              {isLoadingRepos && (
-                <div className="py-4 text-center text-xs font-mono text-muted-foreground">
-                  Loading repositories from GitHub installation...
-                </div>
-              )}
-
-              {repoError && (
-                <div className="rounded border bg-rose-500/10 border-rose-500/20 p-3 text-xs text-rose-600 dark:text-rose-400">
-                  {repoError}
-                </div>
-              )}
-
-              {!isLoadingRepos && !repoError && repositories.length === 0 && (
-                <div className="py-3 text-xs text-muted-foreground">
-                  No repositories were returned for this installation. Update repository access in GitHub settings if needed.
-                </div>
-              )}
-
-              {!isLoadingRepos && repositories.length > 0 && (
-                <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-                  {repositories.map((repo) => {
-                    const checked = selectedRepos.has(repo.fullName);
-                    return (
-                      <label
-                        key={repo.fullName}
-                        className="flex items-center justify-between rounded border bg-background px-3 py-2 text-xs cursor-pointer hover:bg-muted/40"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleRepo(repo.fullName)}
-                            className="h-4 w-4 rounded border-input"
-                          />
-                          <div className="min-w-0">
-                            <div className="font-mono font-semibold text-foreground truncate">
-                              {repo.fullName}
-                            </div>
-                            <div className="text-[11px] text-muted-foreground truncate">
-                              {repo.name} • branch: {repo.defaultBranch || "main"}
-                            </div>
-                          </div>
-                        </div>
-                        <Badge variant="outline" className="text-[10px] font-mono shrink-0 gap-1">
-                          {repo.privateRepo ? (
-                            <>
-                              <Lock className="h-2.5 w-2.5" />
-                              Private
-                            </>
-                          ) : (
-                            <>
-                              <Globe className="h-2.5 w-2.5" />
-                              Public
-                            </>
-                          )}
-                        </Badge>
-                      </label>
-                    );
-                  })}
-                </div>
-              )}
-
-              {registeredRepos && (
-                <div className="rounded border bg-emerald-500/10 border-emerald-500/20 p-2.5 text-xs text-emerald-700 dark:text-emerald-400">
-                  Registered {registeredRepos.length} {registeredRepos.length === 1 ? "repository" : "repositories"} to your ChangeGuard workspace.
-                </div>
-              )}
-
-              {!isLoadingRepos && repositories.length > 0 && (
-                <Button
-                  size="sm"
-                  onClick={handleRegisterSelected}
-                  disabled={isRegistering || selectedRepos.size === 0}
-                  className="w-full font-mono text-xs"
-                >
-                  {isRegistering
-                    ? "Registering Repositories..."
-                    : `Register Selected (${selectedRepos.size})`}
-                </Button>
-              )}
-            </div>
+            {repoSummary && repoSummary.authorizedCount > 0 && repoSummary.unregisteredCount === 0 && (
+              <div className="rounded border bg-emerald-500/10 border-emerald-500/20 p-3 text-xs text-emerald-700 dark:text-emerald-400">
+                All {repoSummary.authorizedCount} authorized repositories are registered and ready for monitoring.
+              </div>
+            )}
           </CardContent>
 
           <CardFooter className="flex flex-col sm:flex-row gap-2 pt-2">
             <Link href="/repositories" className="w-full sm:w-auto flex-1">
-              <Button size="default" className="w-full gap-1.5 font-mono text-xs">
-                <span>Go to Repositories</span>
+              <Button
+                variant={repoSummary && repoSummary.unregisteredCount > 0 ? "outline" : "default"}
+                size="default"
+                className="w-full gap-1.5 font-mono text-xs"
+              >
+                <span>
+                  {repoSummary && repoSummary.unregisteredCount > 0
+                    ? "Skip Registration & Go to Repositories"
+                    : "Go to Repositories"}
+                </span>
                 <ArrowRight className="h-4 w-4" />
               </Button>
             </Link>
