@@ -48,6 +48,7 @@ public class WebhookAnalysisOrchestrator {
     private final GitHubApiClient gitHubApiClient;
     private final GitCommandRunner gitCommandRunner;
     private final RepositoryProperties repositoryProperties;
+    private final GitHubCheckFeedbackService checkFeedbackService;
     private final Executor asyncExecutor = Executors.newCachedThreadPool();
 
     // jobId -> runId mapping for supersession cancellation
@@ -61,7 +62,8 @@ public class WebhookAnalysisOrchestrator {
             AnalysisOrchestrationEngine orchestrationEngine,
             GitHubApiClient gitHubApiClient,
             GitCommandRunner gitCommandRunner,
-            RepositoryProperties repositoryProperties
+            RepositoryProperties repositoryProperties,
+            @Autowired(required = false) GitHubCheckFeedbackService checkFeedbackService
     ) {
         this.jobService = jobService;
         this.pullRequestStore = pullRequestStore;
@@ -70,6 +72,7 @@ public class WebhookAnalysisOrchestrator {
         this.gitHubApiClient = gitHubApiClient;
         this.gitCommandRunner = gitCommandRunner;
         this.repositoryProperties = repositoryProperties;
+        this.checkFeedbackService = checkFeedbackService;
     }
 
     /**
@@ -155,10 +158,16 @@ public class WebhookAnalysisOrchestrator {
             runRepository.save(pendingRun);
 
             updatePullRequestRunIfCurrent(pullRequestId, job.headSha(), runId, null, null);
+            if (checkFeedbackService != null) {
+                checkFeedbackService.publishInProgress(job, managedRepo, pullRequestId, ownerId, runId);
+            }
 
             AnalysisRun result = orchestrationEngine.executePipeline(runId, request);
 
             if (isJobCancelled(job.jobId())) {
+                if (checkFeedbackService != null) {
+                    checkFeedbackService.publishCompletion(job, managedRepo, pullRequestId, ownerId, result.withCancelled());
+                }
                 return;
             }
 
@@ -176,14 +185,33 @@ public class WebhookAnalysisOrchestrator {
                         result.errorMessage() != null ? result.errorMessage() : "Analysis pipeline failed"
                 );
             }
+
+            if (checkFeedbackService != null) {
+                checkFeedbackService.publishCompletion(job, managedRepo, pullRequestId, ownerId, result);
+            }
         } catch (Exception e) {
             log.error("Webhook analysis failed for job {} (PR #{}): {}",
                     job.jobId(), job.pullRequestNumber(), e.getMessage());
-            runRepository.findById(runId).ifPresent(run ->
-                    runRepository.save(run.withFailure(e.getMessage()))
-            );
+            AnalysisRun failedRun = runRepository.findById(runId)
+                    .map(run -> {
+                        AnalysisRun f = run.withFailure(e.getMessage());
+                        runRepository.save(f);
+                        return f;
+                    })
+                    .orElseGet(() -> {
+                        AnalysisRun f = AnalysisRun.pending(
+                                runId,
+                                new AnalysisRequest(managedRepo.repositoryPath(), job.baseSha(), job.headSha(), false),
+                                ownerId
+                        ).withFailure(e.getMessage());
+                        runRepository.save(f);
+                        return f;
+                    });
             if (!isJobCancelled(job.jobId())) {
                 jobService.updateJobState(job.jobId(), AnalysisJobState.FAILED, e.getMessage());
+            }
+            if (checkFeedbackService != null) {
+                checkFeedbackService.publishCompletion(job, managedRepo, pullRequestId, ownerId, failedRun);
             }
         } finally {
             if (cleanupWorkspace && tempWorkspace != null) {

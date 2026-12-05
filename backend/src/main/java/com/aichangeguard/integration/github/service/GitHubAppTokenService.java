@@ -232,6 +232,12 @@ public class GitHubAppTokenService {
         }
     }
 
+    public void evictInstallationToken(Long installationId) {
+        if (installationId != null) {
+            tokenCache.remove(installationId);
+        }
+    }
+
     public void clearCache() {
         tokenCache.clear();
     }

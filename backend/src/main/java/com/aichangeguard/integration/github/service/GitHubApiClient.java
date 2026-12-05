@@ -3,6 +3,7 @@ package com.aichangeguard.integration.github.service;
 import com.aichangeguard.common.error.ChangeGuardException;
 import com.aichangeguard.common.error.ErrorCode;
 import com.aichangeguard.integration.github.config.GitHubAppProperties;
+import com.aichangeguard.integration.github.model.GitHubCheckRunPayload;
 import com.aichangeguard.integration.github.model.GitHubInstallation;
 import com.aichangeguard.integration.github.model.GitHubRepositoryInfo;
 import com.aichangeguard.integration.github.model.InstallationAccessToken;
@@ -484,6 +485,140 @@ public class GitHubApiClient {
                     "Failed to communicate with GitHub API: " + e.getMessage()
             );
         }
+    }
+
+    /**
+     * Creates a GitHub Check Run via {@code POST /repos/{owner}/{repo}/check-runs}.
+     * Automatically refreshes and retries once if the cached installation token returns 401.
+     */
+    public long createCheckRun(Long installationId, String repoFullName, GitHubCheckRunPayload payload) {
+        validateRepoFullName(repoFullName);
+        String url = properties.getApiBaseUrl() + "/repos/" + repoFullName + "/check-runs";
+        HttpResponse<String> response = sendInstallationJsonRequest(installationId, "POST", url, payload);
+
+        if (response.statusCode() != 201 && response.statusCode() != 200) {
+            throw mapChecksApiError("create check run", installationId, repoFullName, response.statusCode());
+        }
+
+        try {
+            JsonNode root = objectMapper.readTree(response.body());
+            long checkRunId = root.path("id").asLong(0L);
+            if (checkRunId <= 0) {
+                throw new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "GitHub Checks API response missing check run id");
+            }
+            return checkRunId;
+        } catch (ChangeGuardException cge) {
+            throw cge;
+        } catch (Exception e) {
+            throw new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "Failed to parse GitHub check run response: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Updates an existing GitHub Check Run via {@code PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}}.
+     * Automatically refreshes and retries once if the cached installation token returns 401.
+     */
+    public void updateCheckRun(Long installationId, String repoFullName, long checkRunId, GitHubCheckRunPayload payload) {
+        validateRepoFullName(repoFullName);
+        if (checkRunId <= 0) {
+            throw new ChangeGuardException(ErrorCode.INVALID_REQUEST, "Valid positive checkRunId is required");
+        }
+        String url = properties.getApiBaseUrl() + "/repos/" + repoFullName + "/check-runs/" + checkRunId;
+        HttpResponse<String> response = sendInstallationJsonRequest(installationId, "PATCH", url, payload);
+
+        if (response.statusCode() != 200 && response.statusCode() != 201) {
+            throw mapChecksApiError("update check run", installationId, repoFullName, response.statusCode());
+        }
+    }
+
+    private HttpResponse<String> sendInstallationJsonRequest(
+            Long installationId,
+            String method,
+            String url,
+            Object bodyObj
+    ) {
+        if (isRateLimited()) {
+            throw new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "GitHub API rate limit exceeded");
+        }
+
+        String jsonBody;
+        try {
+            jsonBody = objectMapper.writeValueAsString(bodyObj);
+        } catch (Exception e) {
+            throw new ChangeGuardException(ErrorCode.INTERNAL_SERVER_ERROR, "Failed to serialize GitHub Checks payload");
+        }
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            String installationToken = getInstallationAccessToken(installationId);
+            if (installationToken == null || installationToken.isBlank()) {
+                throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "GitHub installation access token unavailable");
+            }
+
+            try {
+                HttpRequest.Builder builder = HttpRequest.newBuilder()
+                        .uri(URI.create(url))
+                        .header("Authorization", "Bearer " + installationToken)
+                        .header("Accept", "application/vnd.github+json")
+                        .header("X-GitHub-Api-Version", "2022-11-28")
+                        .header("Content-Type", "application/json")
+                        .header("User-Agent", "ai-changeguard")
+                        .timeout(Duration.ofMillis(properties.getReadTimeoutMs()));
+
+                if ("PATCH".equalsIgnoreCase(method)) {
+                    builder.method("PATCH", HttpRequest.BodyPublishers.ofString(jsonBody));
+                } else {
+                    builder.POST(HttpRequest.BodyPublishers.ofString(jsonBody));
+                }
+
+                HttpResponse<String> response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+
+                recordRateLimitHeaders(
+                        response.headers().firstValue("x-ratelimit-limit").orElse(null),
+                        response.headers().firstValue("x-ratelimit-remaining").orElse(null),
+                        response.headers().firstValue("x-ratelimit-reset").orElse(null)
+                );
+
+                if (response.statusCode() == 401 && attempt == 0) {
+                    log.warn("Installation token rejected (401) for installation {}; evicting cache and refreshing", installationId);
+                    tokenService.evictInstallationToken(installationId);
+                    continue;
+                }
+
+                return response;
+            } catch (ChangeGuardException cge) {
+                throw cge;
+            } catch (Exception e) {
+                log.warn("Network error calling GitHub Checks API for {} (installation {}): {}",
+                        repoFullNameWithoutSecrets(url), installationId, e.getMessage());
+                throw new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "Failed to communicate with GitHub Checks API: " + e.getMessage());
+            }
+        }
+
+        throw new ChangeGuardException(ErrorCode.UNAUTHORIZED, "GitHub installation token rejected after refresh");
+    }
+
+    private ChangeGuardException mapChecksApiError(String op, Long installationId, String repoFullName, int status) {
+        log.warn("GitHub API failed to {} for '{}' (installation {}): HTTP {}", op, repoFullName, installationId, status);
+        if (status == 401) {
+            return new ChangeGuardException(ErrorCode.UNAUTHORIZED, "GitHub installation token unauthorized for Checks API");
+        }
+        if (status == 403) {
+            return new ChangeGuardException(ErrorCode.FORBIDDEN, "GitHub App lacks Checks permission or installation was revoked");
+        }
+        if (status == 404) {
+            return new ChangeGuardException(ErrorCode.RESOURCE_NOT_FOUND, "GitHub repository or check run not found: " + repoFullName);
+        }
+        return new ChangeGuardException(ErrorCode.INTEGRATION_ERROR, "GitHub Checks API returned HTTP " + status);
+    }
+
+    private void validateRepoFullName(String repoFullName) {
+        if (repoFullName == null || !repoFullName.matches("^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$")) {
+            throw new ChangeGuardException(ErrorCode.INVALID_REQUEST, "Invalid repository full name");
+        }
+    }
+
+    private String repoFullNameWithoutSecrets(String url) {
+        return url;
     }
 
     public record RateLimitInfo(

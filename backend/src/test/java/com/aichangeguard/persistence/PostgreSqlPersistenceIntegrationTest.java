@@ -1,8 +1,10 @@
 package com.aichangeguard.persistence;
 
+import com.aichangeguard.integration.github.model.GitHubCheckRunRecord;
 import com.aichangeguard.integration.github.model.GitHubInstallation;
 import com.aichangeguard.integration.github.service.WebhookDeduplicationService;
 import com.aichangeguard.integration.github.store.GitHubCallbackStateStore;
+import com.aichangeguard.integration.github.store.GitHubCheckRunStore;
 import com.aichangeguard.integration.github.store.GitHubInstallationStore;
 import com.aichangeguard.pullrequest.model.PullRequestSummaryDto;
 import com.aichangeguard.pullrequest.store.PullRequestStore;
@@ -93,8 +95,12 @@ class PostgreSqlPersistenceIntegrationTest {
     @Autowired
     private WebhookDeduplicationService deduplicationService;
 
+    @Autowired
+    private GitHubCheckRunStore checkRunStore;
+
     @BeforeEach
     void cleanDatabase() {
+        checkRunStore.clear();
         deduplicationService.clear();
         callbackStateStore.clear();
         installationStore.clear();
@@ -414,5 +420,61 @@ class PostgreSqlPersistenceIntegrationTest {
         WebhookDeduplicationService restarted = new WebhookDeduplicationService(jdbcClient, dataSource);
         assertThat(restarted.recordDeliveryIfNew("del-pg-1", "pull_request")).isFalse();
         assertThat(restarted.recordDeliveryIfNew("del-pg-2", "pull_request")).isTrue();
+    }
+
+    @Test
+    @DisplayName("M. GitHub Check Run records persist in PostgreSQL (V6) and upsert by repo/sha/name across restarts")
+    void githubCheckRunPersistsAndUpsertsInPostgreSql() {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+        GitHubCheckRunRecord initial = new GitHubCheckRunRecord(
+                "chk-pg-1",
+                9001L,
+                "usr-pg-check",
+                "acme/payments",
+                12,
+                "sha-pg-123",
+                "run-pg-1",
+                555001L,
+                "AI ChangeGuard Risk Analysis",
+                "in_progress",
+                null,
+                "IN_PROGRESS",
+                1,
+                null,
+                now,
+                now
+        );
+        checkRunStore.save(initial);
+
+        GitHubCheckRunRecord updated = new GitHubCheckRunRecord(
+                "chk-pg-1",
+                9001L,
+                "usr-pg-check",
+                "acme/payments",
+                12,
+                "sha-pg-123",
+                "run-pg-1",
+                555001L,
+                "AI ChangeGuard Risk Analysis",
+                "completed",
+                "failure",
+                "PUBLISHED",
+                1,
+                null,
+                now,
+                now.plusSeconds(5)
+        );
+        checkRunStore.save(updated);
+
+        // Simulate restart with fresh store instance
+        GitHubCheckRunStore restarted = new GitHubCheckRunStore(jdbcClient, dataSource);
+        GitHubCheckRunRecord reloaded = restarted
+                .findByRepoShaAndName("acme/payments", "sha-pg-123", "AI ChangeGuard Risk Analysis")
+                .orElseThrow();
+        assertThat(reloaded.checkRunId()).isEqualTo(555001L);
+        assertThat(reloaded.status()).isEqualTo("completed");
+        assertThat(reloaded.conclusion()).isEqualTo("failure");
+        assertThat(reloaded.publicationState()).isEqualTo("PUBLISHED");
+        assertThat(restarted.findById("chk-pg-1")).isPresent();
     }
 }

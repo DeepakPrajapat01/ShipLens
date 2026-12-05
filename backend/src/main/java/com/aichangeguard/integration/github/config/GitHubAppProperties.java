@@ -85,6 +85,17 @@ public class GitHubAppProperties {
     /** Explicit GitHub App installation URL override. If blank, constructed from appName. */
     private String installUrl = "";
 
+    /** Public frontend base URL used to build report links in GitHub Check Runs. */
+    private String frontendBaseUrl = "https://aiguard-six.vercel.app";
+
+    public String getFrontendBaseUrl() {
+        return frontendBaseUrl;
+    }
+
+    public void setFrontendBaseUrl(String frontendBaseUrl) {
+        this.frontendBaseUrl = frontendBaseUrl;
+    }
+
     public int getReadTimeoutMs() {
         return readTimeoutMs;
     }

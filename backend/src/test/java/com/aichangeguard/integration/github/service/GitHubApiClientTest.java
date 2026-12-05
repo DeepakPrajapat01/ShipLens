@@ -3,6 +3,7 @@ package com.aichangeguard.integration.github.service;
 import com.aichangeguard.common.error.ChangeGuardException;
 import com.aichangeguard.common.error.ErrorCode;
 import com.aichangeguard.integration.github.config.GitHubAppProperties;
+import com.aichangeguard.integration.github.model.GitHubCheckRunPayload;
 import com.aichangeguard.integration.github.model.GitHubInstallation;
 import com.aichangeguard.integration.github.model.InstallationAccessToken;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -351,6 +352,86 @@ class GitHubApiClientTest {
         HttpRequest captured = requestCaptor.getValue();
         assertThat(captured.uri().toString()).isEqualTo("https://api.github.test/app/installations/4444");
         assertThat(captured.headers().firstValue("Authorization").get()).startsWith("Bearer ");
+    }
+
+    @Test
+    @DisplayName("createCheckRun and updateCheckRun send Checks API payloads and refresh expired token on 401")
+    void checkRunCreateUpdateAndTokenRefresh() throws Exception {
+        Long installationId = 5555L;
+        String tokenJson1 = """
+                {
+                  "token": "ghs_token_old",
+                  "expires_at": "2026-12-31T23:59:59Z"
+                }
+                """;
+        String tokenJson2 = """
+                {
+                  "token": "ghs_token_fresh",
+                  "expires_at": "2027-01-01T23:59:59Z"
+                }
+                """;
+        String createdCheckJson = """
+                {
+                  "id": 987654,
+                  "status": "in_progress"
+                }
+                """;
+
+        HttpResponse<String> tokenResp1 = mockResponse(201, tokenJson1, Map.of());
+        HttpResponse<String> unauthorizedResp = mockResponse(401, "{\"message\":\"Bad credentials\"}", Map.of());
+        HttpResponse<String> tokenResp2 = mockResponse(201, tokenJson2, Map.of());
+        HttpResponse<String> createResp = mockResponse(201, createdCheckJson, Map.of());
+        HttpResponse<String> patchResp = mockResponse(200, "{\"id\":987654,\"status\":\"completed\"}", Map.of());
+
+        doReturn(tokenResp1, unauthorizedResp, tokenResp2, createResp, patchResp)
+                .when(mockHttpClient).send(any(), any());
+
+        GitHubCheckRunPayload inProgress = new GitHubCheckRunPayload(
+                "AI ChangeGuard Risk Analysis",
+                "abc12345",
+                "https://aiguard-six.vercel.app/analysis/run-99",
+                "run-99",
+                "in_progress",
+                null,
+                Instant.now().toString(),
+                null,
+                new GitHubCheckRunPayload.Output("Analysis in progress", "Running...", null, List.of())
+        );
+
+        long checkRunId = apiClient.createCheckRun(installationId, "acme/payments", inProgress);
+        assertThat(checkRunId).isEqualTo(987654L);
+
+        GitHubCheckRunPayload completed = new GitHubCheckRunPayload(
+                "AI ChangeGuard Risk Analysis",
+                "abc12345",
+                "https://aiguard-six.vercel.app/analysis/run-99",
+                "run-99",
+                "completed",
+                "success",
+                null,
+                Instant.now().toString(),
+                new GitHubCheckRunPayload.Output("LOW Risk", "Score: 10/100", null, List.of())
+        );
+
+        apiClient.updateCheckRun(installationId, "acme/payments", checkRunId, completed);
+
+        ArgumentCaptor<HttpRequest> requestCaptor = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(mockHttpClient, times(5)).send(requestCaptor.capture(), any());
+        List<HttpRequest> requests = requestCaptor.getAllValues();
+
+        assertThat(requests.get(1).uri().toString())
+                .isEqualTo("https://api.github.test/repos/acme/payments/check-runs");
+        assertThat(requests.get(1).headers().firstValue("Authorization").get())
+                .isEqualTo("Bearer ghs_token_old");
+
+        assertThat(requests.get(3).uri().toString())
+                .isEqualTo("https://api.github.test/repos/acme/payments/check-runs");
+        assertThat(requests.get(3).headers().firstValue("Authorization").get())
+                .isEqualTo("Bearer ghs_token_fresh");
+
+        assertThat(requests.get(4).method()).isEqualTo("PATCH");
+        assertThat(requests.get(4).uri().toString())
+                .isEqualTo("https://api.github.test/repos/acme/payments/check-runs/987654");
     }
 
     @SuppressWarnings("unchecked")
